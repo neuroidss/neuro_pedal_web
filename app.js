@@ -16,11 +16,48 @@
   let lastPacketId = -1;
   let droppedPackets = 0;
   let pendingReadResolve = null;
+  let wakeLock = null;
 
   const logEl = document.getElementById('logLine');
   function log(msg) {
     if (!document.hidden) {
       logEl.textContent = msg;
+    }
+  }
+
+  // Создаём кнопку OLED-затемнения (держит BLE активным при минимальном расходе батареи)
+  const blackoutOverlay = document.createElement('div');
+  blackoutOverlay.style.cssText = 'position:fixed;inset:0;background:#000;z-index:9999;display:none;align-items:center;justify-content:center;color:#222;font-family:monospace;font-size:12px;';
+  blackoutOverlay.textContent = 'OLED POWER SAVE (DOUBLE TAP TO WAKE)';
+  document.body.appendChild(blackoutOverlay);
+
+  let lastTap = 0;
+  blackoutOverlay.addEventListener('click', function () {
+    const now = Date.now();
+    if (now - lastTap < 350) {
+      blackoutOverlay.style.display = 'none';
+      if (window.NeuroVis) window.NeuroVis.setLive(bleConnected || isSim);
+      if (workletNode) workletNode.port.postMessage({ type: 'vis_active', active: true });
+    }
+    lastTap = now;
+  });
+
+  const btnDark = document.createElement('button');
+  btnDark.textContent = 'OLED';
+  btnDark.style.cssText = 'position:fixed;top:10px;right:64px;z-index:20;padding:5px 10px;font-size:11px;background:rgba(14,18,28,0.88);';
+  btnDark.onclick = async function () {
+    blackoutOverlay.style.display = 'flex';
+    if (workletNode) workletNode.port.postMessage({ type: 'vis_active', active: false });
+    await requestWakeLock();
+  };
+  document.body.appendChild(btnDark);
+
+  async function requestWakeLock() {
+    if ('wakeLock' in navigator && !wakeLock) {
+      try {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', function () { wakeLock = null; });
+      } catch (e) {}
     }
   }
 
@@ -36,6 +73,7 @@
   }
 
   async function ensureAudioEngine() {
+    await requestWakeLock();
     if (audioCtx) {
       if (audioCtx.state !== 'running') {
         await audioCtx.resume();
@@ -46,7 +84,7 @@
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     audioCtx = new AudioCtx({
       sampleRate: 48000,
-      latencyHint: 'playback'
+      latencyHint: 'interactive'
     });
     await audioCtx.audioWorklet.addModule('worklet.js');
     workletNode = new AudioWorkletNode(audioCtx, 'neuro-pedal-worklet', {
@@ -54,13 +92,8 @@
       numberOfOutputs: 1,
       outputChannelCount: [2]
     });
-    // Привязка AudioWorklet к нативному <audio> тегу — запрещает Android усыплять аудиопоток при блокировке экрана
-    const streamDest = audioCtx.createMediaStreamDestination();
-    workletNode.connect(streamDest);
-    const bgAudio = document.createElement('audio');
-    bgAudio.setAttribute('playsinline', '');
-    bgAudio.srcObject = streamDest.stream;
-    bgAudio.play().catch(function () {});
+    // Прямой вывод на ЦАП без двойной буферизации
+    workletNode.connect(audioCtx.destination);
 
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({
@@ -69,42 +102,31 @@
         album: 'Closed-Loop Neurofeedback'
       });
       navigator.mediaSession.setActionHandler('play', async function () {
-        if (audioCtx && audioCtx.state !== 'running') {
-          await audioCtx.resume();
-        }
+        if (audioCtx && audioCtx.state !== 'running') await audioCtx.resume();
         updateMediaSessionState();
       });
       navigator.mediaSession.setActionHandler('pause', async function () {
-        if (audioCtx && audioCtx.state === 'running') {
-          await audioCtx.suspend();
-        }
+        if (audioCtx && audioCtx.state === 'running') await audioCtx.suspend();
         updateMediaSessionState();
       });
     }
 
-    audioCtx.onstatechange = async function () {
-      if ((bleConnected || isSim) && audioCtx.state === 'suspended') {
-        try {
-          await audioCtx.resume();
-        } catch (e) {}
-      }
-      updateMediaSessionState();
-    };
-
     document.addEventListener('visibilitychange', async function () {
+      const isBlackout = blackoutOverlay.style.display === 'flex';
       if (workletNode) {
-        workletNode.port.postMessage({ type: 'vis_active', active: !document.hidden });
+        workletNode.port.postMessage({ type: 'vis_active', active: !document.hidden && !isBlackout });
       }
-      if (audioCtx && audioCtx.state !== 'running' && (bleConnected || isSim)) {
-        try {
-          await audioCtx.resume();
-        } catch (e) {}
+      if (!document.hidden) {
+        await requestWakeLock();
+        if (audioCtx && audioCtx.state !== 'running' && (bleConnected || isSim)) {
+          try { await audioCtx.resume(); } catch (e) {}
+        }
       }
       updateMediaSessionState();
     });
 
     workletNode.port.onmessage = function (e) {
-      if (document.hidden) return;
+      if (document.hidden || blackoutOverlay.style.display === 'flex') return;
       const d = e.data;
       if (d.type !== 'vis') return;
       document.getElementById('vRdl').textContent = d.rDl.toFixed(2);
@@ -121,7 +143,6 @@
       }
     };
 
-    workletNode.port.postMessage({ type: 'vis_active', active: !document.hidden });
     syncConfig();
   }
 
@@ -250,47 +271,44 @@
         const buf = new Uint8Array(e.target.value.buffer);
         if (buf[0] !== 0xA0) return;
 
-        const pktId = buf[1];
-        if (lastPacketId !== -1) {
-          const diff = (pktId - lastPacketId) & 0xFF;
-          if (diff > 1 && diff < 100) {
-            droppedPackets += (diff - 1);
-            if (!document.hidden) {
-              document.getElementById('vDrops').textContent = droppedPackets;
-            }
-          }
-        }
-        lastPacketId = pktId;
 
-        let chCount = 0;
-        if (buf.length === 51 && buf[50] === 0xC0) chCount = 16;
-        else if (buf.length === 33 && buf[32] === 0xC0) chCount = 8;
-        else return;
-
-        const scale = (1.2 / currentPGA / 8388607.0) * 1e6;
-        const sample16 = new Float32Array(16);
-        for (let i = 0; i < chCount; i++) {
-          const start = i < 8 ? (2 + i * 3) : (26 + (i - 8) * 3);
-          let val = (buf[start] << 16) | (buf[start + 1] << 8) | buf[start + 2];
-          if (val & 0x800000) val -= 0x1000000;
-          sample16[i] = val * scale;
-        }
-        if (workletNode) {
-          workletNode.port.postMessage({ type: 'eeg', sample: sample16 });
-        }
-      });
-
-      document.getElementById('btnBle').classList.add('active');
-    } catch (err) {
-      bleConnected = false;
-      isConfiguring = false;
-      setHwControlsDisabled(false);
-      log('BLE Error: ' + err.message);
-    }
-  };
-
-  document.getElementById('selPGA').onchange = function () {
-    const pgaCode = parseInt(document.getElementById('selPGA').value, 10);
+const pktId = buf[1];
+if (lastPacketId !== -1) {
+const diff = (pktId - lastPacketId) & 0xFF;
+if (diff > 1 && diff < 100) {
+droppedPackets += (diff - 1);
+if (!document.hidden && blackoutOverlay.style.display !== 'flex') {
+document.getElementById('vDrops').textContent = droppedPackets;
+}
+}
+}
+lastPacketId = pktId;
+let chCount = 0;
+if (buf.length === 51 && buf[50] === 0xC0) chCount = 16;
+else if (buf.length === 33 && buf[32] === 0xC0) chCount = 8;
+else return;
+const scale = (1.2 / currentPGA / 8388607.0) * 1e6;
+const sample16 = new Float32Array(16);
+for (let i = 0; i < chCount; i++) {
+const start = i < 8 ? (2 + i * 3) : (26 + (i - 8) * 3);
+let val = (buf[start] << 16) | (buf[start + 1] << 8) | buf[start + 2];
+if (val & 0x800000) val -= 0x1000000;
+sample16[i] = val * scale;
+}
+if (workletNode) {
+workletNode.port.postMessage({ type: 'eeg', sample: sample16 });
+}
+});
+document.getElementById('btnBle').classList.add('active');
+} catch (err) {
+bleConnected = false;
+isConfiguring = false;
+setHwControlsDisabled(false);
+log('BLE Error: ' + err.message);
+}
+};
+document.getElementById('selPGA').onchange = function () {
+const pgaCode = parseInt(document.getElementById('selPGA').value, 10);
 currentPGA = [1, 2, 4, 8, 16, 32, 64, 128][pgaCode];
 if (bleConnected) applyHardwareRegisters(false);
 };

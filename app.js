@@ -3,11 +3,18 @@
   const DATA_UUID    = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
   const CMD_UUID     = "c0de0001-36e1-4688-b7f5-ea07361b26a8";
 
+  const isNative = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+
   let audioCtx = null;
   let workletNode = null;
   let micStream = null;
+
+  // Web-BLE & Native-BLE state
   let bleDataChar = null;
   let bleCmdChar = null;
+  let nativeBle = null;
+  let nativeDeviceId = null;
+
   let bleConnected = false;
   let isConfiguring = false;
   let isSim = false;
@@ -25,7 +32,7 @@
     }
   }
 
-  // Создаём кнопку OLED-затемнения (держит BLE активным при минимальном расходе батареи)
+  // Кнопка OLED-затемнения экрана (для браузера и экономии батареи)
   const blackoutOverlay = document.createElement('div');
   blackoutOverlay.style.cssText = 'position:fixed;inset:0;background:#000;z-index:9999;display:none;align-items:center;justify-content:center;color:#222;font-family:monospace;font-size:12px;';
   blackoutOverlay.textContent = 'OLED POWER SAVE (DOUBLE TAP TO WAKE)';
@@ -61,6 +68,35 @@
     }
   }
 
+  async function startNativeForegroundService() {
+    if (!isNative || !window.Capacitor || !window.Capacitor.Plugins) return;
+    const FGS = window.Capacitor.Plugins.ForegroundService;
+    if (!FGS) return;
+    try {
+      if (FGS.requestPermissions) {
+        await FGS.requestPermissions();
+      }
+      if (FGS.createNotificationChannel) {
+        await FGS.createNotificationChannel({
+          id: 'neuropedal_live',
+          name: 'NeuroPedal 23,040-D Live',
+          description: 'Background EEG BLE & Real-Time Audio Engine',
+          importance: 2
+        });
+      }
+      await FGS.startForegroundService({
+        id: 23040,
+        title: 'NeuroPedal 23,040-D Active',
+        body: 'Streaming FreeEEG16 & synthesizing closed-loop audio',
+        smallIcon: 'ic_launcher',
+        notificationChannelId: 'neuropedal_live',
+        serviceType: 16 // connectedDevice (Android 14+)
+      });
+    } catch (e) {
+      console.warn('ForegroundService note:', e);
+    }
+  }
+
   function setHwControlsDisabled(disabled) {
     document.getElementById('selPGA').disabled = disabled;
     document.getElementById('selSPS').disabled = disabled;
@@ -74,6 +110,9 @@
 
   async function ensureAudioEngine() {
     await requestWakeLock();
+    if (isNative) {
+      await startNativeForegroundService();
+    }
     if (audioCtx) {
       if (audioCtx.state !== 'running') {
         await audioCtx.resume();
@@ -92,7 +131,6 @@
       numberOfOutputs: 1,
       outputChannelCount: [2]
     });
-    // Прямой вывод на ЦАП без двойной буферизации
     workletNode.connect(audioCtx.destination);
 
     if ('mediaSession' in navigator) {
@@ -118,9 +156,9 @@
       }
       if (!document.hidden) {
         await requestWakeLock();
-        if (audioCtx && audioCtx.state !== 'running' && (bleConnected || isSim)) {
-          try { await audioCtx.resume(); } catch (e) {}
-        }
+      }
+      if (audioCtx && audioCtx.state !== 'running' && (bleConnected || isSim)) {
+        try { await audioCtx.resume(); } catch (e) {}
       }
       updateMediaSessionState();
     });
@@ -160,18 +198,49 @@
     updateMediaSessionState();
   }
 
+  // === УНИВЕРСАЛЬНЫЙ ТРАНСПОРТ SPI (WEB-BLE ИЛИ NATIVE CAPACITOR BLE) ===
+  function bytesToHex(bytes) {
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+
+  function hexToBytes(hexStr) {
+    const clean = hexStr.replace(/[^0-9a-fA-F]/g, '');
+    const out = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = parseInt(clean.substr(i * 2, 2), 16);
+    }
+    return out;
+  }
+
+  async function writeCmdRaw(uint8Arr) {
+    if (isNative && nativeBle && nativeDeviceId) {
+      await nativeBle.write({
+        deviceId: nativeDeviceId,
+        service: SERVICE_UUID,
+        characteristic: CMD_UUID,
+        value: bytesToHex(uint8Arr)
+      });
+    } else if (bleCmdChar) {
+      await bleCmdChar.writeValue(uint8Arr);
+    }
+  }
+
   async function readReg(addr) {
-    if (!bleCmdChar) return null;
+    if (!bleCmdChar && !(isNative && nativeBle && nativeDeviceId)) return null;
     return new Promise(async function (resolve) {
       pendingReadResolve = resolve;
       try {
-        await bleCmdChar.writeValue(new Uint8Array([addr]));
+        await writeCmdRaw(new Uint8Array([addr]));
         setTimeout(function () {
           if (pendingReadResolve === resolve) {
             pendingReadResolve = null;
             resolve(null);
           }
-        }, 400);
+        }, 450);
       } catch (e) {
         resolve(null);
       }
@@ -180,13 +249,12 @@
 
   async function writeRegVerified(addr, val, mask) {
     if (mask === undefined) mask = null;
-    if (!bleCmdChar) return false;
     for (let attempt = 1; attempt <= 3; attempt++) {
       const data = mask !== null
         ? new Uint8Array([addr, (val >> 8) & 0xFF, val & 0xFF, (mask >> 8) & 0xFF, mask & 0xFF])
         : new Uint8Array([addr, (val >> 8) & 0xFF, val & 0xFF]);
       try {
-        await bleCmdChar.writeValue(data);
+        await writeCmdRaw(data);
         await new Promise(function (r) { setTimeout(r, 70); });
         const readVal = await readReg(addr);
         if (readVal === null) throw new Error('Timeout');
@@ -200,7 +268,7 @@
   }
 
   async function applyHardwareRegisters(applyAll) {
-    if (!bleConnected || !bleCmdChar || isConfiguring) return;
+    if (!bleConnected || isConfiguring) return;
     isConfiguring = true;
     setHwControlsDisabled(true);
 
@@ -214,64 +282,29 @@
     document.getElementById('vDrops').textContent = '0';
 
     if (applyAll || newSPS !== currentSPS) {
-      log('Writing SPS=' + newSPS + ' Hz (reg 0x03)...');
-      await writeRegVerified(0x03, spsCode << 2, 0x001C);
-      currentSPS = newSPS;
-    }
 
-    if (applyAll) {
-      await writeRegVerified(0x08, 15, 0x000F);
-    }
-
-    if (applyAll || newPGA !== currentPGA) {
-      log('Writing PGA=' + newPGA + 'x (regs 0x04, 0x05)...');
-      const pgaVal = (pgaCode << 12) | (pgaCode << 8) | (pgaCode << 4) | pgaCode;
-      await writeRegVerified(0x04, pgaVal);
-      await writeRegVerified(0x05, pgaVal);
-      currentPGA = newPGA;
-    }
-
-    syncConfig();
-    document.getElementById('btnBle').textContent = 'BLE ' + currentPGA + 'x@' + currentSPS;
-    log('LIVE: 16CH @ ' + currentSPS + ' SPS | PGA ' + currentPGA + 'x -> 23,040-D WM');
-
-    isConfiguring = false;
-    setHwControlsDisabled(false);
-  }
-
-  document.getElementById('btnBle').onclick = async function () {
-    try {
-      await ensureAudioEngine();
-      isSim = false;
-      document.getElementById('btnSim').classList.remove('active');
-      log('Scanning Web-BLE for FreeEEG16...');
-
-      const device = await navigator.bluetooth.requestDevice({
-        filters: [{ services: [SERVICE_UUID] }]
-      });
-      const server = await device.gatt.connect();
-      const service = await server.getPrimaryService(SERVICE_UUID);
-      bleDataChar = await service.getCharacteristic(DATA_UUID);
-      bleCmdChar = await service.getCharacteristic(CMD_UUID);
-
-      await bleCmdChar.startNotifications();
-      bleCmdChar.addEventListener('characteristicvaluechanged', function (e) {
-        const v = new DataView(e.target.value.buffer);
-        if (v.byteLength === 3 && pendingReadResolve) {
-          pendingReadResolve(v.getUint16(1, false));
-          pendingReadResolve = null;
-        }
-      });
-
-      bleConnected = true;
-      await applyHardwareRegisters(true);
-
-      await bleDataChar.startNotifications();
-      bleDataChar.addEventListener('characteristicvaluechanged', function (e) {
-        const buf = new Uint8Array(e.target.value.buffer);
-        if (buf[0] !== 0xA0) return;
-
-
+log('Writing SPS=' + newSPS + ' Hz (reg 0x03)...');
+await writeRegVerified(0x03, spsCode << 2, 0x001C);
+currentSPS = newSPS;
+}
+if (applyAll) {
+await writeRegVerified(0x08, 15, 0x000F);
+}
+if (applyAll || newPGA !== currentPGA) {
+log('Writing PGA=' + newPGA + 'x (regs 0x04, 0x05)...');
+const pgaVal = (pgaCode << 12) | (pgaCode << 8) | (pgaCode << 4) | pgaCode;
+await writeRegVerified(0x04, pgaVal);
+await writeRegVerified(0x05, pgaVal);
+currentPGA = newPGA;
+}
+syncConfig();
+document.getElementById('btnBle').textContent = 'BLE ' + currentPGA + 'x@' + currentSPS;
+log('LIVE: 16CH @ ' + currentSPS + ' SPS | PGA ' + currentPGA + 'x -> 23,040-D WM');
+isConfiguring = false;
+setHwControlsDisabled(false);
+}
+function handleIncomingPacket(buf) {
+if (!buf || buf[0] !== 0xA0) return;
 const pktId = buf[1];
 if (lastPacketId !== -1) {
 const diff = (pktId - lastPacketId) & 0xFF;
@@ -298,13 +331,101 @@ sample16[i] = val * scale;
 if (workletNode) {
 workletNode.port.postMessage({ type: 'eeg', sample: sample16 });
 }
+}
+// === ПОДКЛЮЧЕНИЕ BLE (АВТОВЫБОР NATIVE APK ИЛИ WEB-BLE) ===
+document.getElementById('btnBle').onclick = async function () {
+try {
+await ensureAudioEngine();
+isSim = false;
+document.getElementById('btnSim').classList.remove('active');
+if (isNative) {
+nativeBle = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BluetoothLe;
+if (!nativeBle) {
+throw new Error('Native BluetoothLe plugin not found in APK');
+}
+log('Initializing Native Android BLE...');
+await nativeBle.initialize({ androidNeverForLocation: true });
+const dev = await nativeBle.requestDevice({
+services: [SERVICE_UUID]
+});
+nativeDeviceId = dev.deviceId;
+log('Connecting to ' + (dev.name || nativeDeviceId) + '...');
+await nativeBle.connect({
+deviceId: nativeDeviceId,
+onDisconnect: function () {
+bleConnected = false;
+document.getElementById('btnBle').classList.remove('active');
+document.getElementById('btnBle').textContent = '1. CONNECT BLE + AUDIO';
+log('BLE Disconnected');
+}
+});
+// Запрашиваем минимальный интервал опроса BLE (7.5 мс) для работы без потерь
+if (nativeBle.requestConnectionPriority) {
+try {
+await nativeBle.requestConnectionPriority({
+deviceId: nativeDeviceId,
+connectionPriority: 1 // CONNECTION_PRIORITY_HIGH
+});
+} catch (e) {}
+}
+await nativeBle.startNotifications({
+deviceId: nativeDeviceId,
+service: SERVICE_UUID,
+characteristic: CMD_UUID
+});
+nativeBle.addListener('notification|' + nativeDeviceId + '|' + SERVICE_UUID + '|' + CMD_UUID, function (res) {
+const bytes = hexToBytes(res.value);
+if (bytes.length === 3 && pendingReadResolve) {
+const val16 = (bytes[1] << 8) | bytes[2];
+pendingReadResolve(val16);
+pendingReadResolve = null;
+}
+});
+bleConnected = true;
+await applyHardwareRegisters(true);
+await nativeBle.startNotifications({
+deviceId: nativeDeviceId,
+service: SERVICE_UUID,
+characteristic: DATA_UUID
+});
+nativeBle.addListener('notification|' + nativeDeviceId + '|' + SERVICE_UUID + '|' + DATA_UUID, function (res) {
+handleIncomingPacket(hexToBytes(res.value));
+});
+document.getElementById('btnBle').classList.add('active');
+return;
+}
+// === ВЕТКА ОБЫЧНОГО БРАУЗЕРА (WEB-BLE) ===
+if (!navigator.bluetooth) {
+throw new Error('Web Bluetooth not supported in this browser');
+}
+log('Scanning Web-BLE for FreeEEG16...');
+const device = await navigator.bluetooth.requestDevice({
+filters: [{ services: [SERVICE_UUID] }]
+});
+const server = await device.gatt.connect();
+const service = await server.getPrimaryService(SERVICE_UUID);
+bleDataChar = await service.getCharacteristic(DATA_UUID);
+bleCmdChar = await service.getCharacteristic(CMD_UUID);
+await bleCmdChar.startNotifications();
+bleCmdChar.addEventListener('characteristicvaluechanged', function (e) {
+const v = new DataView(e.target.value.buffer);
+if (v.byteLength === 3 && pendingReadResolve) {
+pendingReadResolve(v.getUint16(1, false));
+pendingReadResolve = null;
+}
+});
+bleConnected = true;
+await applyHardwareRegisters(true);
+await bleDataChar.startNotifications();
+bleDataChar.addEventListener('characteristicvaluechanged', function (e) {
+handleIncomingPacket(new Uint8Array(e.target.value.buffer));
 });
 document.getElementById('btnBle').classList.add('active');
 } catch (err) {
 bleConnected = false;
 isConfiguring = false;
 setHwControlsDisabled(false);
-log('BLE Error: ' + err.message);
+log('BLE Error: ' + (err && err.message ? err.message : String(err)));
 }
 };
 document.getElementById('selPGA').onchange = function () {

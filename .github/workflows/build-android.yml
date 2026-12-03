@@ -63,6 +63,47 @@ jobs:
           txt = txt.replace("<application", perms + "    <application", 1).replace("</application>", svc + "    </application>", 1)
           open(p, "w").write(txt)
           '
+      - name: Patch MainActivity for Screen-Off Execution
+        run: |
+          MAIN_ACT=$(find android/app/src/main/java -name "MainActivity.java")
+          cat << 'EOF' > "$MAIN_ACT"
+          package org.neuroidss.neuropedal;
+
+          import android.os.Bundle;
+          import android.os.PowerManager;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              private PowerManager.WakeLock wakeLock;
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                  if (pm != null) {
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NeuroPedal::CPUWakeLock");
+                      wakeLock.acquire();
+                  }
+              }
+
+              @Override
+              public void onPause() {
+                  super.onPause();
+                  if (this.bridge != null && this.bridge.getWebView() != null) {
+                      this.bridge.getWebView().onResume();
+                      this.bridge.getWebView().resumeTimers();
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (wakeLock != null && wakeLock.isHeld()) {
+                      wakeLock.release();
+                  }
+                  super.onDestroy();
+              }
+          }
+          EOF
 
       - name: Sync Capacitor and Build APK
         run: |

@@ -40,11 +40,13 @@ jobs:
           npx cap init "NeuroPedal" "org.neuroidss.neuropedal" --web-dir www
           npx cap add android
 
-      - name: Configure AndroidManifest permissions & service
+      - name: Configure AndroidManifest permissions & ForegroundService
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
-          PERMS='<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />\n    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />'
+          PERMS='<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />\n    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />'
           sed -i "s|<application|${PERMS}\n    <application|" "$MANIFEST"
+          SERVICE='<service android:name="io.capawesome.capacitorjs.plugins.androidforegroundservice.AndroidForegroundService" android:foregroundServiceType="connectedDevice|mediaPlayback" android:exported="false" />'
+          sed -i "s|</application>|    ${SERVICE}\n    </application>|" "$MANIFEST"
 
       - name: Sync Capacitor and Build APK
         run: |
@@ -68,5 +70,5 @@ jobs:
           body: |
             ### Automated Reproducible Build
             This APK was compiled and cryptographically attested directly by GitHub Actions from the public source code without manual binary uploads.
-            - **Foreground Service & WakeLock** enabled for screen-off BLE + AudioWorklet execution.
+            - **Native Android BLE (`CONNECTION_PRIORITY_HIGH`)** + **Foreground Service** enabled for screen-off execution.
             - **Zero-Server 23,040-D Working Memory Core** running locally on device.

@@ -1,7 +1,8 @@
-name: Build & Attest Android APK Release
+name: Build & Attest Android APK
 
 on:
   push:
+    branches: [ main ]
     tags:
       - 'v*'
   workflow_dispatch:
@@ -12,7 +13,7 @@ permissions:
   attestations: write
 
 jobs:
-  build-and-release:
+  build-apk:
     runs-on: ubuntu-latest
 
     steps:
@@ -39,12 +40,11 @@ jobs:
           npm install @capawesome-team/capacitor-android-foreground-service@6 @capacitor-community/bluetooth-le@6
           npx cap init "NeuroPedal" "org.neuroidss.neuropedal" --web-dir www
           npx cap add android
-          npx cap sync android
 
       - name: Configure AndroidManifest permissions & ForegroundService
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
-          PERMS='<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />\n    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />'
+          PERMS='<uses-permission android:name="android.permission.BLUETOOTH" />\n    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />\n    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />\n    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />'
           sed -i "s|<application|${PERMS}\n    <application|" "$MANIFEST"
           SERVICE='<service android:name="io.capawesome.capacitorjs.plugins.androidforegroundservice.AndroidForegroundService" android:foregroundServiceType="connectedDevice|mediaPlayback" android:exported="false" />'
           sed -i "s|</application>|    ${SERVICE}\n    </application>|" "$MANIFEST"
@@ -57,12 +57,19 @@ jobs:
           ./gradlew assembleDebug
           cp app/build/outputs/apk/debug/app-debug.apk ../NeuroPedal-23040D.apk
 
+      - name: Upload Test APK Artifact (on every push to main)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NeuroPedal-23040D-APK
+          path: NeuroPedal-23040D.apk
+
       - name: Generate Cryptographic Build Provenance (SLSA)
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: 'NeuroPedal-23040D.apk'
 
-      - name: Publish Verified GitHub Release
+      - name: Publish Verified GitHub Release (tags v* only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:

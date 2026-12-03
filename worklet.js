@@ -39,6 +39,9 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this._initResonators();
 
     this.dcState = new Float32Array(NUM_CH);
+     this.tmpXAc = new Float32Array(NUM_CH);
+ this.tmpRawChord = new Float32Array(NUM_PAIRS);
+ this.tmpRelMid = new Float32Array(NUM_PAIRS);
     this.rmsUv = 0.0;
     this.C_6x120 = new Float32Array(NUM_BANDS * NUM_PAIRS);
     this.M_bar = new Float32Array(NUM_BANDS * G_SLOTS * L_SLOTS * NUM_PAIRS);
@@ -309,7 +312,7 @@ return out;
 }
 _stepWMCore(x16) {
 let meanAc = 0.0, sqSum = 0.0;
-const xAc = new Float32Array(NUM_CH);
+const xAc = this.tmpXAc;
 for (let c = 0; c < NUM_CH; c++) {
 this.dcState[c] += (x16[c] - this.dcState[c]) * this.alphaDc;
 const ac = x16[c] - this.dcState[c];
@@ -468,8 +471,8 @@ this.S_cur[l * NUM_PAIRS + d] = acc;
 }
 }
 let rawChordNormSq = 1e-5, dotMidChord = 0.0;
-const rawChord = new Float32Array(NUM_PAIRS);
-const relMid = new Float32Array(NUM_PAIRS);
+ const rawChord = this.tmpRawChord;
+ const relMid = this.tmpRelMid;
 for (let d = 0; d < NUM_PAIRS; d++) {
 const zp = 0.5 * (this.S_cur[d] + this.S_cur[NUM_PAIRS + d]);
 const zn = 0.5 * (this.S_cur[3 * NUM_PAIRS + d] + this.S_cur[4 * NUM_PAIRS + d]);

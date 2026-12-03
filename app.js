@@ -54,7 +54,13 @@
       numberOfOutputs: 1,
       outputChannelCount: [2]
     });
-    workletNode.connect(audioCtx.destination);
+    // Привязка AudioWorklet к нативному <audio> тегу — запрещает Android усыплять аудиопоток при блокировке экрана
+    const streamDest = audioCtx.createMediaStreamDestination();
+    workletNode.connect(streamDest);
+    const bgAudio = document.createElement('audio');
+    bgAudio.setAttribute('playsinline', '');
+    bgAudio.srcObject = streamDest.stream;
+    bgAudio.play().catch(function () {});
 
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({

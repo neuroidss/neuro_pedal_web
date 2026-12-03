@@ -37,6 +37,7 @@ jobs:
           npm init -y
           npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
           npm install @capawesome-team/capacitor-android-foreground-service@6 @capacitor-community/bluetooth-le@6
+          npx cap sync android
           npx cap init "NeuroPedal" "org.neuroidss.neuropedal" --web-dir www
           npx cap add android
 

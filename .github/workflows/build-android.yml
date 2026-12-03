@@ -43,11 +43,26 @@ jobs:
 
       - name: Configure AndroidManifest permissions & ForegroundService
         run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          PERMS='<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />\n    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />'
-          sed -i "s|<application|${PERMS}\n    <application|" "$MANIFEST"
-          SERVICE='<service android:name="io.capawesome.capacitorjs.plugins.androidforegroundservice.AndroidForegroundService" android:foregroundServiceType="connectedDevice|mediaPlayback" android:exported="false" />'
-          sed -i "s|</application>|    ${SERVICE}\n    </application>|" "$MANIFEST"
+          python3 -c '
+          p = "android/app/src/main/AndroidManifest.xml"
+          txt = open(p).read()
+          perms = """    <uses-permission android:name="android.permission.BLUETOOTH" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+          """
+          svc = """    <service android:name="io.capawesome.capacitorjs.plugins.androidforegroundservice.AndroidForegroundService" android:foregroundServiceType="connectedDevice|mediaPlayback" android:exported="false" />
+          """
+          txt = txt.replace("<application", perms + "    <application", 1).replace("</application>", svc + "    </application>", 1)
+          open(p, "w").write(txt)
+          '
 
       - name: Sync Capacitor and Build APK
         run: |

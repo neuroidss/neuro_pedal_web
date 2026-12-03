@@ -206,6 +206,8 @@ window.NeuroVis = (function () {
 
   function renderLoop(t) {
     requestAnimationFrame(renderLoop);
+    if (document.hidden) return;
+
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.floor(window.innerWidth * dpr);
     const h = Math.floor(window.innerHeight * dpr);
@@ -246,6 +248,7 @@ window.NeuroVis = (function () {
     },
     updateFromWorklet: function (d) {
       state.isLive = true;
+      if (document.hidden) return;
       for (let i = 0; i < 120; i++) {
         state.amp120[i] = Math.min(2.5, d.amp120[i] * 1.4);
         state.temp120[i] = d.temp120[i];

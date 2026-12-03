@@ -18,6 +18,7 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this.wetMix = 0.74;
     this.minGate = 0.15;
     this.useSim = false;
+    this.visActive = true;
     this.simStep = 0;
 
     this.eegQueue = [];
@@ -117,6 +118,8 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
           this.qHead = 0;
         }
         this.eegQueue.push(d.sample);
+      } else if (d.type === 'vis_active') {
+        this.visActive = !!d.active;
       } else if (d.type === 'cfg') {
         if (d.mode !== undefined) this.mode = d.mode;
         if (d.style !== undefined) {
@@ -284,10 +287,9 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
 
   _synthSimEeg() {
     const t = (this.simStep++) / this.eegFs;
-    const drift = 0.08 * Math.sin(TWO_PI * 0.05 * t);
-    const phiDl = TWO_PI * (2.28 * t + drift);
-    const phiTh = 2.0 * phiDl;
-
+const drift = 0.08 * Math.sin(TWO_PI * 0.05 * t);
+const phiDl = TWO_PI * (2.28 * t + drift);
+const phiTh = 2.0 * phiDl;
 const fgEnv = Math.max(0, Math.cos(phiTh));
 const sgEnv = Math.max(0, Math.sin(phiTh));
 const rot = Math.sin(TWO_PI * 0.11 * t);
@@ -710,7 +712,7 @@ outR[n] = Math.tanh((foundation + (wmR + echoR) * wetScale) * 1.05) * 0.92;
 }
 this.audBarPhase4 = (this.audBarPhase4 + effDlStep * N) % 4.0;
 this.audThPhase = (this.audThPhase + effThStep * N) % 1.0;
-if ((this.tickCounter++ & 7) === 0) {
+if (this.visActive && (this.tickCounter++ & 7) === 0) {
 let chordNorm = 0, sagNorm = 0, tempMean = 0;
 const zPast = new Float32Array(NUM_PAIRS);
 const zNow = new Float32Array(NUM_PAIRS);

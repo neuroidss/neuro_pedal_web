@@ -19,7 +19,9 @@
 
   const logEl = document.getElementById('logLine');
   function log(msg) {
-    logEl.textContent = msg;
+    if (!document.hidden) {
+      logEl.textContent = msg;
+    }
   }
 
   function setHwControlsDisabled(disabled) {
@@ -27,17 +29,24 @@
     document.getElementById('selSPS').disabled = disabled;
   }
 
+  function updateMediaSessionState() {
+    if (!('mediaSession' in navigator)) return;
+    const active = (bleConnected || isSim) && audioCtx && audioCtx.state === 'running';
+    navigator.mediaSession.playbackState = active ? 'playing' : 'paused';
+  }
+
   async function ensureAudioEngine() {
     if (audioCtx) {
-      if (audioCtx.state === 'suspended') {
+      if (audioCtx.state !== 'running') {
         await audioCtx.resume();
       }
+      updateMediaSessionState();
       return;
     }
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     audioCtx = new AudioCtx({
       sampleRate: 48000,
-      latencyHint: 'interactive'
+      latencyHint: 'playback'
     });
     await audioCtx.audioWorklet.addModule('worklet.js');
     workletNode = new AudioWorkletNode(audioCtx, 'neuro-pedal-worklet', {
@@ -47,7 +56,49 @@
     });
     workletNode.connect(audioCtx.destination);
 
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: 'NeuroPedal 23,040-D Live',
+        artist: 'FreeEEG16-alpha2 Cortical Synth',
+        album: 'Closed-Loop Neurofeedback'
+      });
+      navigator.mediaSession.setActionHandler('play', async function () {
+        if (audioCtx && audioCtx.state !== 'running') {
+          await audioCtx.resume();
+        }
+        updateMediaSessionState();
+      });
+      navigator.mediaSession.setActionHandler('pause', async function () {
+        if (audioCtx && audioCtx.state === 'running') {
+          await audioCtx.suspend();
+        }
+        updateMediaSessionState();
+      });
+    }
+
+    audioCtx.onstatechange = async function () {
+      if ((bleConnected || isSim) && audioCtx.state === 'suspended') {
+        try {
+          await audioCtx.resume();
+        } catch (e) {}
+      }
+      updateMediaSessionState();
+    };
+
+    document.addEventListener('visibilitychange', async function () {
+      if (workletNode) {
+        workletNode.port.postMessage({ type: 'vis_active', active: !document.hidden });
+      }
+      if (audioCtx && audioCtx.state !== 'running' && (bleConnected || isSim)) {
+        try {
+          await audioCtx.resume();
+        } catch (e) {}
+      }
+      updateMediaSessionState();
+    });
+
     workletNode.port.onmessage = function (e) {
+      if (document.hidden) return;
       const d = e.data;
       if (d.type !== 'vis') return;
       document.getElementById('vRdl').textContent = d.rDl.toFixed(2);
@@ -63,6 +114,8 @@
         window.NeuroVis.updateFromWorklet(d);
       }
     };
+
+    workletNode.port.postMessage({ type: 'vis_active', active: !document.hidden });
     syncConfig();
   }
 
@@ -77,6 +130,7 @@
       useSim: isSim,
       eegFs: currentSPS
     });
+    updateMediaSessionState();
   }
 
   async function readReg(addr) {
@@ -195,7 +249,9 @@
           const diff = (pktId - lastPacketId) & 0xFF;
           if (diff > 1 && diff < 100) {
             droppedPackets += (diff - 1);
-            document.getElementById('vDrops').textContent = droppedPackets;
+            if (!document.hidden) {
+              document.getElementById('vDrops').textContent = droppedPackets;
+            }
           }
         }
         lastPacketId = pktId;
@@ -229,58 +285,52 @@
 
   document.getElementById('selPGA').onchange = function () {
     const pgaCode = parseInt(document.getElementById('selPGA').value, 10);
-    currentPGA = [1, 2, 4, 8, 16, 32, 64, 128][pgaCode];
-    if (bleConnected) applyHardwareRegisters(false);
-  };
-
-  document.getElementById('selSPS').onchange = function () {
-    const spsCode = parseInt(document.getElementById('selSPS').value, 10);
-    currentSPS = spsCode === 6 ? 500 : 250;
-    if (bleConnected) applyHardwareRegisters(false);
-    else syncConfig();
-  };
-
-  document.getElementById('btnSim').onclick = async function () {
-    try {
-      await ensureAudioEngine();
-      isSim = !isSim;
-      document.getElementById('btnSim').classList.toggle('active', isSim);
-      if (window.NeuroVis) window.NeuroVis.setLive(isSim || bleConnected);
-      syncConfig();
-      log(isSim ? 'DEMO SIM ACTIVE (' + currentSPS + ' SPS): 6-band + Ripple EEG -> 120-D Audio' : 'DEMO SIM PAUSED');
-    } catch (err) {
-      log('Audio Error: ' + err.message);
-    }
-  };
-
-  document.getElementById('btnPalette').onclick = function () {
-    if (!window.NeuroVis) return;
-    const p = window.NeuroVis.cyclePalette();
-    document.getElementById('btnPalette').textContent = 'PALETTE ' + p;
-  };
-
-  document.getElementById('btnToggleHud').onclick = function () {
-    document.getElementById('hudPanel').classList.toggle('hidden');
-  };
-
-  document.getElementById('selMode').onchange = async function () {
-    const mode = document.getElementById('selMode').value;
-    if (mode === 'accompaniment' && !micStream) {
-      try {
-        await ensureAudioEngine();
-        micStream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-        });
-        const src = audioCtx.createMediaStreamSource(micStream);
-        src.connect(workletNode);
-        log('Microphone connected for 120-D Semantic Accompaniment!');
-      } catch (e) {
-        log('Mic access denied: ' + e.message);
-      }
-    }
-    syncConfig();
-  };
-
+currentPGA = [1, 2, 4, 8, 16, 32, 64, 128][pgaCode];
+if (bleConnected) applyHardwareRegisters(false);
+};
+document.getElementById('selSPS').onchange = function () {
+const spsCode = parseInt(document.getElementById('selSPS').value, 10);
+currentSPS = spsCode === 6 ? 500 : 250;
+if (bleConnected) applyHardwareRegisters(false);
+else syncConfig();
+};
+document.getElementById('btnSim').onclick = async function () {
+try {
+await ensureAudioEngine();
+isSim = !isSim;
+document.getElementById('btnSim').classList.toggle('active', isSim);
+if (window.NeuroVis) window.NeuroVis.setLive(isSim || bleConnected);
+syncConfig();
+log(isSim ? 'DEMO SIM ACTIVE (' + currentSPS + ' SPS): 6-band + Ripple EEG -> 120-D Audio' : 'DEMO SIM PAUSED');
+} catch (err) {
+log('Audio Error: ' + err.message);
+}
+};
+document.getElementById('btnPalette').onclick = function () {
+if (!window.NeuroVis) return;
+const p = window.NeuroVis.cyclePalette();
+document.getElementById('btnPalette').textContent = 'PALETTE ' + p;
+};
+document.getElementById('btnToggleHud').onclick = function () {
+document.getElementById('hudPanel').classList.toggle('hidden');
+};
+document.getElementById('selMode').onchange = async function () {
+const mode = document.getElementById('selMode').value;
+if (mode === 'accompaniment' && !micStream) {
+try {
+await ensureAudioEngine();
+micStream = await navigator.mediaDevices.getUserMedia({
+audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+});
+const src = audioCtx.createMediaStreamSource(micStream);
+src.connect(workletNode);
+log('Microphone connected for 120-D Semantic Accompaniment!');
+} catch (e) {
+log('Mic access denied: ' + e.message);
+}
+}
+syncConfig();
+};
 document.getElementById('selStyle').onchange = syncConfig;
 document.getElementById('rngAssist').oninput = function (e) {
 document.getElementById('lblAssist').textContent = parseFloat(e.target.value).toFixed(2);

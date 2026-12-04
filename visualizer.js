@@ -1,10 +1,19 @@
 window.NeuroVis = (function () {
+  // True physical 26-mm FreeEEG16-alpha2 coordinates (in mm) + REF (+5.50, 0) + GND (-5.49, 0)
+  const RAW_X16 = [
+    10.14,  7.43,  2.75,  2.72, -2.72, -2.75, -7.42, -10.14,
+   -10.14, -7.43, -2.75, -2.72,  2.72,  2.75,  7.43,  10.14
+  ];
+  const RAW_Y16 = [
+    -2.72, -7.43, -4.77, -10.15, -10.14, -4.77, -7.42, -2.73,
+     2.72,  7.43,  4.76,  10.14,  10.15,  4.77,  7.42,  2.71
+  ];
+  const SCALE_MM = 0.62 / 10.6;
   const ex16 = new Float32Array(16);
   const ey16 = new Float32Array(16);
   for (let i = 0; i < 16; i++) {
-    const a = (2.0 * Math.PI * i) / 16.0;
-    ex16[i] = 0.62 * Math.cos(a);
-    ey16[i] = 0.62 * Math.sin(a);
+    ex16[i] = RAW_X16[i] * SCALE_MM;
+    ey16[i] = RAW_Y16[i] * SCALE_MM;
   }
 
   const projX = new Float32Array(120);
@@ -48,6 +57,8 @@ window.NeuroVis = (function () {
     p0: [-0.15, -0.1],
     p1: [0.0, 0.18],
     p2: [0.18, -0.05],
+    waveBeta: [0.12, 0.0],
+    waveFastG: [-0.12, 0.0],
     trail: new Float32Array(48 * 2),
     trailPtr: 0
   };
@@ -72,8 +83,12 @@ window.NeuroVis = (function () {
     'uniform vec2 uP0;',
     'uniform vec2 uP1;',
     'uniform vec2 uP2;',
+    'uniform vec2 uWaveBeta;',
+    'uniform vec2 uWaveFastG;',
     'uniform vec2 uTrail[48];',
     'out vec4 fragColor;',
+    'const vec2 REF_PIN = vec2( 0.3217, 0.0);',
+    'const vec2 GND_PIN = vec2(-0.3211, 0.0);',
     'vec3 paletteRGB(float val, float temp) {',
     '  float p = clamp(0.5 * (1.0 + temp), 0.0, 1.0);',
     '  if (uPalette == 1) {',
@@ -90,6 +105,13 @@ window.NeuroVis = (function () {
     '  vec2 d = (p - a) - t * ab;',
     '  return dot(d, d);',
     '}',
+    'float arrowGlow(vec2 uv, vec2 v) {',
+    '  float vn = sqrt(dot(v, v) + 1e-8);',
+    '  vec2 vend = (v / vn) * (0.30 * tanh(vn * 8.0) + 0.08);',
+    '  float d2s = segDist2(uv, vec2(0.0), vend);',
+    '  vec2 dt = uv - vend;',
+    '  return max(exp(-d2s * 2600.0) * 0.85, exp(-dot(dt, dt) * 1600.0) * 1.25);',
+    '}',
     'void main() {',
     '  float minDim = min(uRes.x, uRes.y);',
     '  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / (0.5 * minDim);',
@@ -105,7 +127,7 @@ window.NeuroVis = (function () {
     '        float w = uAmp[idx];',
     '        if (w > 0.01) {',
     '          float d2 = segDist2(uv, uElec[i], uElec[j]);',
-    '          float m = exp(-d2 * 1100.0) * w;',
+    '          float m = exp(-d2 * 1150.0) * w;',
     '          webInt += m;',
     '          webTmp += m * uTemp[idx];',
     '        }',
@@ -132,8 +154,11 @@ window.NeuroVis = (function () {
     '  float elGlow = 0.0;',
     '  for (int i = 0; i < 16; i++) {',
     '    vec2 de = uv - uElec[i];',
-    '    elGlow = max(elGlow, exp(-dot(de, de) * 1800.0));',
+    '    elGlow = max(elGlow, exp(-dot(de, de) * 1900.0));',
     '  }',
+    '  float refGlow = exp(-dot(uv - REF_PIN, uv - REF_PIN) * 1400.0);',
+    '  float gndGlow = exp(-dot(uv - GND_PIN, uv - GND_PIN) * 1400.0);',
+    '  float pcbRing = exp(-((r - 0.635) * (r - 0.635)) * 5500.0) * 0.25;',
     '  float arcGlow = 0.0;',
     '  if (r < 0.64) {',
     '    for (int k = 0; k < 28; k++) {',
@@ -150,6 +175,8 @@ window.NeuroVis = (function () {
     '    trailGlow += exp(-dot(dt, dt) * 2800.0);',
     '  }',
     '  trailGlow *= 0.28;',
+    '  float wbGlow = (r < 0.55) ? arrowGlow(uv, uWaveBeta) : 0.0;',
+    '  float wgGlow = (r < 0.55) ? arrowGlow(uv, uWaveFastG) : 0.0;',
     '  float futDot = exp(-dot(uv - uP2, uv - uP2) * 1700.0);',
     '  float pastDot = exp(-dot(uv - uP0, uv - uP0) * 2100.0);',
     '  vec3 col = vec3(0.018, 0.020, 0.032)',
@@ -157,9 +184,14 @@ window.NeuroVis = (function () {
     '    + paletteRGB(crownInt * 0.85, crownTmp)',
     '    + vec3(1.0, 0.85, 0.25) * arcGlow',
     '    + vec3(0.25, 0.85, 1.0) * trailGlow',
+    '    + vec3(1.0, 0.22, 0.35) * wbGlow',
+    '    + vec3(0.15, 0.95, 0.85) * wgGlow',
+    '    + vec3(1.0, 0.25, 0.12) * refGlow',
+    '    + vec3(0.15, 1.0, 0.45) * gndGlow',
     '    + vec3(1.2, 0.22, 0.88) * futDot',
     '    + vec3(0.12, 0.82, 1.2) * pastDot',
-    '    + vec3(0.75) * elGlow;',
+    '    + vec3(0.75) * elGlow',
+    '    + vec3(0.50) * pcbRing;',
     '  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);',
     '}'
   ].join('\n');
@@ -195,6 +227,8 @@ window.NeuroVis = (function () {
   const uP0 = gl.getUniformLocation(prog, 'uP0');
   const uP1 = gl.getUniformLocation(prog, 'uP1');
   const uP2 = gl.getUniformLocation(prog, 'uP2');
+  const uWaveBeta = gl.getUniformLocation(prog, 'uWaveBeta');
+  const uWaveFastG = gl.getUniformLocation(prog, 'uWaveFastG');
   const uTrail = gl.getUniformLocation(prog, 'uTrail');
 
   const elecFlat = new Float32Array(32);
@@ -225,6 +259,8 @@ window.NeuroVis = (function () {
       state.p0 = [0.28 * Math.cos(sec), 0.28 * Math.sin(sec)];
       state.p1 = [0.35 * Math.cos(sec + 1.1), 0.35 * Math.sin(sec + 1.1)];
       state.p2 = [0.28 * Math.cos(sec + 2.2), 0.28 * Math.sin(sec + 2.2)];
+      state.waveBeta = [Math.cos(sec * 0.7) * 0.15, Math.sin(sec * 0.7) * 0.15];
+      state.waveFastG = [-Math.cos(sec * 0.7 + 0.3) * 0.15, -Math.sin(sec * 0.7 + 0.3) * 0.15];
     }
     gl.uniform2f(uRes, w, h);
     gl.uniform1i(uPalette, state.paletteMode);
@@ -233,6 +269,8 @@ window.NeuroVis = (function () {
     gl.uniform2fv(uP0, state.p0);
     gl.uniform2fv(uP1, state.p1);
     gl.uniform2fv(uP2, state.p2);
+    gl.uniform2fv(uWaveBeta, state.waveBeta);
+    gl.uniform2fv(uWaveFastG, state.waveFastG);
     gl.uniform2fv(uTrail, state.trail);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
@@ -260,6 +298,8 @@ window.NeuroVis = (function () {
       }
       state.p1 = project120(mid);
       state.p2 = project120(d.zFut);
+      if (d.waveBeta) state.waveBeta = d.waveBeta;
+      if (d.waveFastG) state.waveFastG = d.waveFastG;
 
       const sPt = project120(d.s120);
       state.trail[state.trailPtr * 2] = sPt[0];

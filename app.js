@@ -37,7 +37,6 @@
     }
   }
 
-  // Режим OLED-затемнения (для браузера и экономии заряда)
   const blackoutOverlay = document.createElement('div');
   blackoutOverlay.style.cssText = 'position:fixed;inset:0;background:#000;z-index:9999;display:none;align-items:center;justify-content:center;color:#222;font-family:monospace;font-size:12px;';
   blackoutOverlay.textContent = 'OLED POWER SAVE (DOUBLE TAP TO WAKE)';
@@ -78,9 +77,7 @@
     const FGS = p && p.ForegroundService;
     if (!FGS) return;
     try {
-      if (FGS.requestPermissions) {
-        await FGS.requestPermissions();
-      }
+      if (FGS.requestPermissions) await FGS.requestPermissions();
       if (FGS.createNotificationChannel) {
         await FGS.createNotificationChannel({
           id: 'neuropedal_live',
@@ -117,9 +114,7 @@
     await requestWakeLock();
     await startNativeForegroundService();
     if (audioCtx) {
-      if (audioCtx.state !== 'running') {
-        await audioCtx.resume();
-      }
+      if (audioCtx.state !== 'running') await audioCtx.resume();
       updateMediaSessionState();
       return;
     }
@@ -157,9 +152,7 @@
       if (workletNode) {
         workletNode.port.postMessage({ type: 'vis_active', active: !document.hidden && !isBlackout });
       }
-      if (!document.hidden) {
-        await requestWakeLock();
-      }
+      if (!document.hidden) await requestWakeLock();
       if (audioCtx && audioCtx.state !== 'running' && (bleConnected || isSim)) {
         try { await audioCtx.resume(); } catch (e) {}
       }
@@ -170,14 +163,29 @@
       if (document.hidden || blackoutOverlay.style.display === 'flex') return;
       const d = e.data;
       if (d.type !== 'vis') return;
+
+      const dlHz = Math.max(0.5, d.dlHz || 2.0);
+      const thHz = d.thHz || 5.2;
       document.getElementById('vRdl').textContent = d.rDl.toFixed(2);
-      document.getElementById('vBpm').textContent = (d.dlHz * 60).toFixed(1);
+      document.getElementById('vBpm').textContent = (dlHz * 60).toFixed(1);
       document.getElementById('vRth').textContent = d.rTh.toFixed(2);
+      document.getElementById('vThHz').textContent = thHz.toFixed(2);
+      document.getElementById('vThDl').textContent = (thHz / dlHz).toFixed(2);
       document.getElementById('vGate').textContent = d.gate.toFixed(2);
       document.getElementById('vRms').textContent = d.rms.toFixed(1);
-      document.getElementById('vChord').textContent = d.chordNorm.toFixed(2);
-      document.getElementById('vSag').textContent = d.sagNorm.toFixed(2);
-      document.getElementById('vTemp').textContent = (d.tempMean >= 0 ? '+' : '') + d.tempMean.toFixed(2);
+
+      document.getElementById('vEi').textContent = (d.eiSlope || 0).toFixed(2);
+      document.getElementById('vGIn').textContent = (d.gateIn || 0).toFixed(2);
+      document.getElementById('vLga').textContent = Math.round(d.lgaDeg || 90) + '°';
+      document.getElementById('vFitR').textContent = (d.fitR || 0).toFixed(2);
+      document.getElementById('vHrs').textContent = (d.hrs >= 0 ? '+' : '') + (d.hrs || 0).toFixed(2);
+      document.getElementById('vCoRip').textContent = (d.coripFrac || 0).toFixed(2);
+      document.getElementById('vWbg').textContent = (d.waveRelCosBG >= 0 ? '+' : '') + (d.waveRelCosBG || 0).toFixed(2);
+
+      document.getElementById('vReg').textContent = (d.regionName || 'FCz') + '(' + Math.round((d.regionConf || 0) * 100) + '%)';
+      document.getElementById('vInt').textContent = Math.round(d.intTauMs || 45) + 'ms';
+      document.getElementById('vAud').textContent = (d.probListening >= 0.55 ? 'YES ' : 'no ') + Math.round((d.probListening || 0) * 100) + '%';
+      document.getElementById('vVis').textContent = (d.probWatching >= 0.55 ? 'YES ' : 'no ') + Math.round((d.probWatching || 0) * 100) + '%';
 
       if (window.NeuroVis) {
         window.NeuroVis.updateFromWorklet(d);
@@ -291,198 +299,185 @@
     }
 
     if (applyAll) {
+      await writeRegVerified(0x08, 15, 0x000F);
+    }
+    if (applyAll || newPGA !== currentPGA) {
+      log('Writing PGA=' + newPGA + 'x (regs 0x04, 0x05)...');
+      const pgaVal = (pgaCode << 12) | (pgaCode << 8) | (pgaCode << 4) | pgaCode;
+      await writeRegVerified(0x04, pgaVal);
+      await writeRegVerified(0x05, pgaVal);
+      currentPGA = newPGA;
+    }
+    syncConfig();
+    document.getElementById('btnBle').textContent = 'BLE ' + currentPGA + 'x@' + currentSPS;
+    log('LIVE: 16CH @ ' + currentSPS + ' SPS | PGA ' + currentPGA + 'x -> Direct 6x120-D WM');
+    isConfiguring = false;
+    setHwControlsDisabled(false);
+  }
 
-await writeRegVerified(0x08, 15, 0x000F);
-}
-if (applyAll || newPGA !== currentPGA) {
-log('Writing PGA=' + newPGA + 'x (regs 0x04, 0x05)...');
-const pgaVal = (pgaCode << 12) | (pgaCode << 8) | (pgaCode << 4) | pgaCode;
-await writeRegVerified(0x04, pgaVal);
-await writeRegVerified(0x05, pgaVal);
-currentPGA = newPGA;
-}
-syncConfig();
-document.getElementById('btnBle').textContent = 'BLE ' + currentPGA + 'x@' + currentSPS;
-log('LIVE: 16CH @ ' + currentSPS + ' SPS | PGA ' + currentPGA + 'x -> 23,040-D WM');
-isConfiguring = false;
-setHwControlsDisabled(false);
-}
-function handleIncomingPacket(buf) {
-if (!buf || buf[0] !== 0xA0) return;
-const pktId = buf[1];
-if (lastPacketId !== -1) {
-const diff = (pktId - lastPacketId) & 0xFF;
-if (diff > 1 && diff < 100) {
-droppedPackets += (diff - 1);
-if (!document.hidden && blackoutOverlay.style.display !== 'flex') {
-document.getElementById('vDrops').textContent = droppedPackets;
-}
-}
-}
-lastPacketId = pktId;
-let chCount = 0;
-if (buf.length === 51 && buf[50] === 0xC0) chCount = 16;
-else if (buf.length === 33 && buf[32] === 0xC0) chCount = 8;
-else return;
-const scale = (1.2 / currentPGA / 8388607.0) * 1e6;
-const sample16 = new Float32Array(16);
-for (let i = 0; i < chCount; i++) {
-const start = i < 8 ? (2 + i * 3) : (26 + (i - 8) * 3);
-let val = (buf[start] << 16) | (buf[start + 1] << 8) | buf[start + 2];
-if (val & 0x800000) val -= 0x1000000;
-sample16[i] = val * scale;
-}
-if (workletNode) {
-workletNode.port.postMessage({ type: 'eeg', sample: sample16 });
-}
-}
-document.getElementById('btnBle').onclick = async function () {
-try {
-await ensureAudioEngine();
-isSim = false;
-document.getElementById('btnSim').classList.remove('active');
-const p = getCapPlugins();
-if (p && p.BluetoothLe) {
-const nativeBle = p.BluetoothLe;
-log('Initializing Native Android BLE...');
-await nativeBle.initialize({ androidNeverForLocation: true });
-const dev = await nativeBle.requestDevice({
-services: [SERVICE_UUID]
-});
-nativeDeviceId = dev.deviceId;
-log('Connecting to ' + (dev.name || nativeDeviceId) + '...');
-await nativeBle.connect({
-deviceId: nativeDeviceId,
-onDisconnect: function () {
-bleConnected = false;
-document.getElementById('btnBle').classList.remove('active');
-document.getElementById('btnBle').textContent = '1. CONNECT BLE + AUDIO';
-log('BLE Disconnected');
-}
-});
-if (nativeBle.requestConnectionPriority) {
-try {
-await nativeBle.requestConnectionPriority({
-deviceId: nativeDeviceId,
-connectionPriority: 1
-});
-} catch (e) {}
-}
-await nativeBle.startNotifications({
-deviceId: nativeDeviceId,
-service: SERVICE_UUID,
-characteristic: CMD_UUID
-});
-nativeBle.addListener('notification|' + nativeDeviceId + '|' + SERVICE_UUID + '|' + CMD_UUID, function (res) {
-const bytes = hexToBytes(res.value);
-if (bytes.length === 3 && pendingReadResolve) {
-const val16 = (bytes[1] << 8) | bytes[2];
-pendingReadResolve(val16);
-pendingReadResolve = null;
-}
-});
-bleConnected = true;
-await applyHardwareRegisters(true);
-await nativeBle.startNotifications({
-deviceId: nativeDeviceId,
-service: SERVICE_UUID,
-characteristic: DATA_UUID
-});
-nativeBle.addListener('notification|' + nativeDeviceId + '|' + SERVICE_UUID + '|' + DATA_UUID, function (res) {
-handleIncomingPacket(hexToBytes(res.value));
-});
-document.getElementById('btnBle').classList.add('active');
-return;
-}
-if (!navigator.bluetooth) {
-const capInfo = window.Capacitor ? ('CapKeys:' + Object.keys(getCapPlugins() || {}).join(',')) : 'NoCap';
-throw new Error('navigator.bluetooth missing (' + capInfo + ')');
-}
-log('Scanning Web-BLE for FreeEEG16...');
-const device = await navigator.bluetooth.requestDevice({
-filters: [{ services: [SERVICE_UUID] }]
-});
-const server = await device.gatt.connect();
-const service = await server.getPrimaryService(SERVICE_UUID);
-bleDataChar = await service.getCharacteristic(DATA_UUID);
-bleCmdChar = await service.getCharacteristic(CMD_UUID);
-await bleCmdChar.startNotifications();
-bleCmdChar.addEventListener('characteristicvaluechanged', function (e) {
-const v = new DataView(e.target.value.buffer);
-if (v.byteLength === 3 && pendingReadResolve) {
-pendingReadResolve(v.getUint16(1, false));
-pendingReadResolve = null;
-}
-});
-bleConnected = true;
-await applyHardwareRegisters(true);
-await bleDataChar.startNotifications();
-bleDataChar.addEventListener('characteristicvaluechanged', function (e) {
-handleIncomingPacket(new Uint8Array(e.target.value.buffer));
-});
-document.getElementById('btnBle').classList.add('active');
-} catch (err) {
-bleConnected = false;
-isConfiguring = false;
-setHwControlsDisabled(false);
-log('BLE Error: ' + (err && err.message ? err.message : String(err)));
-}
-};
-document.getElementById('selPGA').onchange = function () {
-const pgaCode = parseInt(document.getElementById('selPGA').value, 10);
-currentPGA = [1, 2, 4, 8, 16, 32, 64, 128][pgaCode];
-if (bleConnected) applyHardwareRegisters(false);
-};
-document.getElementById('selSPS').onchange = function () {
-const spsCode = parseInt(document.getElementById('selSPS').value, 10);
-currentSPS = spsCode === 6 ? 500 : 250;
-if (bleConnected) applyHardwareRegisters(false);
-else syncConfig();
-};
-document.getElementById('btnSim').onclick = async function () {
-try {
-await ensureAudioEngine();
-isSim = !isSim;
-document.getElementById('btnSim').classList.toggle('active', isSim);
-if (window.NeuroVis) window.NeuroVis.setLive(isSim || bleConnected);
-syncConfig();
-log(isSim ? 'DEMO SIM ACTIVE (' + currentSPS + ' SPS): 6-band + Ripple EEG -> 120-D Audio' : 'DEMO SIM PAUSED');
-} catch (err) {
-log('Audio Error: ' + err.message);
-}
-};
-document.getElementById('btnPalette').onclick = function () {
-if (!window.NeuroVis) return;
-const p = window.NeuroVis.cyclePalette();
-document.getElementById('btnPalette').textContent = 'PALETTE ' + p;
-};
-document.getElementById('btnToggleHud').onclick = function () {
-document.getElementById('hudPanel').classList.toggle('hidden');
-};
-document.getElementById('selMode').onchange = async function () {
-const mode = document.getElementById('selMode').value;
-if (mode === 'accompaniment' && !micStream) {
-try {
-await ensureAudioEngine();
-micStream = await navigator.mediaDevices.getUserMedia({
-audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-});
-const src = audioCtx.createMediaStreamSource(micStream);
-src.connect(workletNode);
-log('Microphone connected for 120-D Semantic Accompaniment!');
-} catch (e) {
-log('Mic access denied: ' + e.message);
-}
-}
-syncConfig();
-};
-document.getElementById('selStyle').onchange = syncConfig;
-document.getElementById('rngAssist').oninput = function (e) {
-document.getElementById('lblAssist').textContent = parseFloat(e.target.value).toFixed(2);
-syncConfig();
-};
-document.getElementById('rngWet').oninput = function (e) {
-document.getElementById('lblWet').textContent = parseFloat(e.target.value).toFixed(2);
-syncConfig();
-};
+  function handleIncomingPacket(buf) {
+    if (!buf || buf[0] !== 0xA0) return;
+    const pktId = buf[1];
+    if (lastPacketId !== -1) {
+      const diff = (pktId - lastPacketId) & 0xFF;
+      if (diff > 1 && diff < 100) {
+        droppedPackets += (diff - 1);
+        if (!document.hidden && blackoutOverlay.style.display !== 'flex') {
+          document.getElementById('vDrops').textContent = droppedPackets;
+        }
+      }
+    }
+    lastPacketId = pktId;
+    let chCount = 0;
+    if (buf.length === 51 && buf[50] === 0xC0) chCount = 16;
+    else if (buf.length === 33 && buf[32] === 0xC0) chCount = 8;
+    else return;
+    const scale = (1.2 / currentPGA / 8388607.0) * 1e6;
+    const sample16 = new Float32Array(16);
+    for (let i = 0; i < chCount; i++) {
+      const start = i < 8 ? (2 + i * 3) : (26 + (i - 8) * 3);
+      let val = (buf[start] << 16) | (buf[start + 1] << 8) | buf[start + 2];
+      if (val & 0x800000) val -= 0x1000000;
+      sample16[i] = val * scale;
+    }
+    if (workletNode) {
+      workletNode.port.postMessage({ type: 'eeg', sample: sample16 });
+    }
+  }
+
+  document.getElementById('btnBle').onclick = async function () {
+    try {
+      await ensureAudioEngine();
+      isSim = false;
+      document.getElementById('btnSim').classList.remove('active');
+      const p = getCapPlugins();
+      if (p && p.BluetoothLe) {
+        const nativeBle = p.BluetoothLe;
+        log('Initializing Native Android BLE...');
+        await nativeBle.initialize({ androidNeverForLocation: true });
+        const dev = await nativeBle.requestDevice({ services: [SERVICE_UUID] });
+        nativeDeviceId = dev.deviceId;
+        log('Connecting to ' + (dev.name || nativeDeviceId) + '...');
+        await nativeBle.connect({
+          deviceId: nativeDeviceId,
+          onDisconnect: function () {
+            bleConnected = false;
+            document.getElementById('btnBle').classList.remove('active');
+            document.getElementById('btnBle').textContent = '1. CONNECT BLE + AUDIO';
+            log('BLE Disconnected');
+          }
+        });
+        if (nativeBle.requestConnectionPriority) {
+          try {
+            await nativeBle.requestConnectionPriority({ deviceId: nativeDeviceId, connectionPriority: 1 });
+          } catch (e) {}
+        }
+        await nativeBle.startNotifications({ deviceId: nativeDeviceId, service: SERVICE_UUID, characteristic: CMD_UUID });
+        nativeBle.addListener('notification|' + nativeDeviceId + '|' + SERVICE_UUID + '|' + CMD_UUID, function (res) {
+          const bytes = hexToBytes(res.value);
+          if (bytes.length === 3 && pendingReadResolve) {
+            pendingReadResolve((bytes[1] << 8) | bytes[2]);
+            pendingReadResolve = null;
+          }
+        });
+        bleConnected = true;
+        await applyHardwareRegisters(true);
+        await nativeBle.startNotifications({ deviceId: nativeDeviceId, service: SERVICE_UUID, characteristic: DATA_UUID });
+        nativeBle.addListener('notification|' + nativeDeviceId + '|' + SERVICE_UUID + '|' + DATA_UUID, function (res) {
+          handleIncomingPacket(hexToBytes(res.value));
+        });
+        document.getElementById('btnBle').classList.add('active');
+        return;
+      }
+      if (!navigator.bluetooth) {
+        const capInfo = window.Capacitor ? ('CapKeys:' + Object.keys(getCapPlugins() || {}).join(',')) : 'NoCap';
+        throw new Error('navigator.bluetooth missing (' + capInfo + ')');
+      }
+      log('Scanning Web-BLE for FreeEEG16...');
+      const device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
+      const server = await device.gatt.connect();
+      const service = await server.getPrimaryService(SERVICE_UUID);
+      bleDataChar = await service.getCharacteristic(DATA_UUID);
+      bleCmdChar = await service.getCharacteristic(CMD_UUID);
+      await bleCmdChar.startNotifications();
+      bleCmdChar.addEventListener('characteristicvaluechanged', function (e) {
+        const v = new DataView(e.target.value.buffer);
+        if (v.byteLength === 3 && pendingReadResolve) {
+          pendingReadResolve(v.getUint16(1, false));
+          pendingReadResolve = null;
+        }
+      });
+      bleConnected = true;
+      await applyHardwareRegisters(true);
+      await bleDataChar.startNotifications();
+      bleDataChar.addEventListener('characteristicvaluechanged', function (e) {
+        handleIncomingPacket(new Uint8Array(e.target.value.buffer));
+      });
+      document.getElementById('btnBle').classList.add('active');
+    } catch (err) {
+      bleConnected = false;
+      isConfiguring = false;
+      setHwControlsDisabled(false);
+      log('BLE Error: ' + (err && err.message ? err.message : String(err)));
+    }
+  };
+
+  document.getElementById('selPGA').onchange = function () {
+    const pgaCode = parseInt(document.getElementById('selPGA').value, 10);
+    currentPGA = [1, 2, 4, 8, 16, 32, 64, 128][pgaCode];
+    if (bleConnected) applyHardwareRegisters(false);
+  };
+  document.getElementById('selSPS').onchange = function () {
+    const spsCode = parseInt(document.getElementById('selSPS').value, 10);
+    currentSPS = spsCode === 6 ? 500 : 250;
+    if (bleConnected) applyHardwareRegisters(false);
+    else syncConfig();
+  };
+  document.getElementById('btnSim').onclick = async function () {
+    try {
+      await ensureAudioEngine();
+      isSim = !isSim;
+      document.getElementById('btnSim').classList.toggle('active', isSim);
+      if (window.NeuroVis) window.NeuroVis.setLive(isSim || bleConnected);
+      syncConfig();
+      log(isSim ? 'DEMO SIM ACTIVE (' + currentSPS + ' SPS): Direct 6x120-D Toroidal WM Synth' : 'DEMO SIM PAUSED');
+    } catch (err) {
+      log('Audio Error: ' + err.message);
+    }
+  };
+  document.getElementById('btnPalette').onclick = function () {
+    if (!window.NeuroVis) return;
+    const p = window.NeuroVis.cyclePalette();
+    document.getElementById('btnPalette').textContent = 'PALETTE ' + p;
+  };
+  document.getElementById('btnToggleHud').onclick = function () {
+    document.getElementById('hudPanel').classList.toggle('hidden');
+  };
+  document.getElementById('selMode').onchange = async function () {
+    const mode = document.getElementById('selMode').value;
+    if (mode === 'accompaniment' && !micStream) {
+      try {
+        await ensureAudioEngine();
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        });
+        const src = audioCtx.createMediaStreamSource(micStream);
+        src.connect(workletNode);
+        log('Microphone connected for 120-D Semantic Accompaniment!');
+      } catch (e) {
+        log('Mic access denied: ' + e.message);
+      }
+    }
+    syncConfig();
+  };
+  document.getElementById('selStyle').onchange = syncConfig;
+  document.getElementById('rngAssist').oninput = function (e) {
+    document.getElementById('lblAssist').textContent = parseFloat(e.target.value).toFixed(2);
+    syncConfig();
+  };
+  document.getElementById('rngWet').oninput = function (e) {
+    document.getElementById('lblWet').textContent = parseFloat(e.target.value).toFixed(2);
+    syncConfig();
+  };
 })();
+

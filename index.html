@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>NeuroPedal 23,040-D — Mobile Web-BLE & WebGL2</title>
+<title>NeuroPedal 23,040-D — Direct 6x120-D Toroidal WM Web</title>
 <style>
   :root {
     --bg: #05060a;
@@ -26,13 +26,13 @@
   }
   .hud-top {
     position: fixed; top: 10px; left: 10px; right: 10px; z-index: 10;
-    display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: space-between;
-    pointer-events: none;
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: flex-start;
+    pointer-events: none; padding-right: 105px;
   }
   .pill {
     background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-    padding: 5px 9px; font-size: 11px; backdrop-filter: blur(8px); pointer-events: auto;
-    display: flex; align-items: center; gap: 8px;
+    padding: 5px 9px; font-size: 10.5px; backdrop-filter: blur(8px); pointer-events: auto;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
   }
   .pill b { color: var(--accent); }
   .pill .gold { color: var(--accent2); }
@@ -74,15 +74,25 @@
 
 <div class="hud-top">
   <div class="pill">
-    <span>RΔ <b id="vRdl">0.00</b> (<span id="vBpm">136.8</span> BPM)</span>
-    <span>Rθ <b id="vRth">0.00</b></span>
+    <span>RΔ <b id="vRdl">0.00</b> (<span id="vBpm">120.0</span> BPM)</span>
+    <span>Rθ <b id="vRth">0.00</b> (<span id="vThHz">5.20</span>Hz | θ/Δ <b id="vThDl">2.60</b>x)</span>
     <span>Gate <b id="vGate">0.00</b></span>
     <span>RMS <b id="vRms">0.0</b>µV</span>
   </div>
-  <div class="pill" style="margin-right: 54px;">
-    <span>Chord <b id="vChord">0.00</b></span>
-    <span>Sag <span class="gold" id="vSag">0.00</span></span>
-    <span>Temp <b id="vTemp">+0.00</b></span>
+  <div class="pill">
+    <span>1/f <b id="vEi">1.20</b></span>
+    <span>In <b id="vGIn">0.50</b></span>
+    <span>LGA <b id="vLga">90°</b></span>
+    <span>FitR <span class="gold" id="vFitR">0.00</span></span>
+    <span>HRS <b id="vHrs">+0.00</b></span>
+    <span>CoRip <b id="vCoRip">0.00</b></span>
+    <span>W_bg <b id="vWbg">+0.00</b></span>
+  </div>
+  <div class="pill">
+    <span>REG <span class="gold" id="vReg">FCz(17%)</span></span>
+    <span>INT <b id="vInt">45ms</b></span>
+    <span>AUD <b id="vAud">no 0%</b></span>
+    <span>VIS <b id="vVis">no 0%</b></span>
     <span>Drops <b id="vDrops" style="color:#f87171">0</b></span>
   </div>
 </div>
@@ -90,7 +100,7 @@
 <button id="btnToggleHud">HUD</button>
 
 <div class="hud-bottom" id="hudPanel">
-  <div id="logLine">23,040-D WM Engine Ready. Tap BLE or DEMO SIM.</div>
+  <div id="logLine">23,040-D Direct 6x120-D Toroidal WM Engine Ready. Tap BLE or DEMO SIM.</div>
   <div class="btn-row">
     <button id="btnBle" class="primary">1. CONNECT BLE + AUDIO</button>
     <button id="btnSim">DEMO SIM (NO EEG)</button>

@@ -77,6 +77,19 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
       this.curlW136[NUM_PAIRS + c] = ((COORDS_X16[c] * dy - COORDS_Y16[c] * dx) / 100.0) / NUM_PAIRS_136;
     }
 
+    // Topological neighbor lookup on the 32-cell (4 Delta x 8 Theta) torus
+    this.idxThPrev32 = new Uint8Array(32);
+    this.idxThNext32 = new Uint8Array(32);
+    this.idxDlPrev32 = new Uint8Array(32);
+    for (let g = 0; g < G_SLOTS; g++) {
+      for (let l = 0; l < L_SLOTS; l++) {
+        const s = g * L_SLOTS + l;
+        this.idxThPrev32[s] = g * L_SLOTS + ((l + L_SLOTS - 1) % L_SLOTS);
+        this.idxThNext32[s] = g * L_SLOTS + ((l + 1) % L_SLOTS);
+        this.idxDlPrev32[s] = ((g + G_SLOTS - 1) % G_SLOTS) * L_SLOTS + l;
+      }
+    }
+
     this._initCarriers();
     this._initResonators();
     this._initToroidalRdmBank();
@@ -100,18 +113,24 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this.tmpLp4x16 = new Float32Array(4 * NUM_CH);
     this.tmpSlotW8 = new Float32Array(L_SLOTS);
     this.tmpSlotW4 = new Float32Array(G_SLOTS);
+    this.tmpW32 = new Float32Array(32);
     this.tmpRaw120 = new Float32Array(NUM_PAIRS);
     this.tmpGamma120 = new Float32Array(NUM_PAIRS);
     this.tmpMeaning120 = new Float32Array(NUM_PAIRS);
-    this.tmpThField120 = new Float32Array(NUM_PAIRS);
-    this.tmpDlField120 = new Float32Array(NUM_PAIRS);
+    this.tmpZNow120 = new Float32Array(NUM_PAIRS);
+    this.tmpZThPrev120 = new Float32Array(NUM_PAIRS);
+    this.tmpZThNext120 = new Float32Array(NUM_PAIRS);
+    this.tmpZDlPrev120 = new Float32Array(NUM_PAIRS);
+    this.tmpVThFlow120 = new Float32Array(NUM_PAIRS);
+    this.tmpVDlFlow120 = new Float32Array(NUM_PAIRS);
+    this.tmpCrossDlLock120 = new Float32Array(NUM_PAIRS);
 
     this.C_6x120 = new Float32Array(NUM_BANDS * NUM_PAIRS);
     this.C_ref_6x16 = new Float32Array(NUM_BANDS * NUM_CH);
     this.M_bar = new Float32Array(NUM_BANDS * G_SLOTS * L_SLOTS * NUM_PAIRS);
     this.M_word = new Float32Array(G_SLOTS * L_SLOTS * NUM_PAIRS);
 
-    // Full-rank 120-D per-dipole Push-Pull & Prosp/Retro working memory state (ZERO scalar collapse!)
+    // Full-rank 120-D per-dipole Push-Pull & Prosp/Retro working memory state
     this.dipLogP4x120 = new Float32Array(4 * NUM_PAIRS);
     this.dipOscMean4x120 = new Float32Array(4 * NUM_PAIRS);
     this.dipOscVar4x120 = new Float32Array(4 * NUM_PAIRS).fill(0.25);
@@ -130,11 +149,10 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this.tmpRipPlv120 = new Float32Array(NUM_PAIRS);
     this.burstZ = new Float32Array(NUM_PAIRS);
 
-    // Audio-rate 6x120-D full-rank mirrors
+    // Audio-rate 6x120-D full-rank mirrors at current (g_Delta, l_Theta) and previous Delta (g_Delta-1, l_Theta)
     this.audS = new Float32Array(this.sState);
     this.audW_6x120 = new Float32Array(NUM_BANDS * NUM_PAIRS);
-    this.audThetaSlice_8x120 = new Float32Array(L_SLOTS * NUM_PAIRS);
-    this.audDeltaSlice_4x120 = new Float32Array(G_SLOTS * NUM_PAIRS);
+    this.audWDlPrev_6x120 = new Float32Array(NUM_BANDS * NUM_PAIRS);
     this.audBurst = new Float32Array(NUM_PAIRS);
     this.audGate120 = new Float32Array(NUM_PAIRS).fill(0.5);
     this.audClear120 = new Float32Array(NUM_PAIRS);
@@ -153,14 +171,10 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this.dipVar120 = new Float32Array(NUM_PAIRS).fill(0.05);
     this.tmpM16w = new Float32Array(16 * NUM_PAIRS);
     this.tmpRdmVec120 = new Float32Array(NUM_PAIRS);
-    this.tmpUG4x120 = new Float32Array(G_SLOTS * NUM_PAIRS);
-    this.tmpMu120 = new Float32Array(NUM_PAIRS);
-    this.fastGSlow120 = new Float32Array(NUM_PAIRS);
     this.wmLgaDeg = 90.0;
     this.wmLgs = 0.8;
     this.rdmFitR = 0.0;
     this.wmHrs = 0.0;
-    this.wmGateTransfer = 0.0;
 
     // Passive 16-ch ACF (INT_ms), NatF, EOG, and 16-ch Multivariate Audio/Visual TRF
     this.acHist64x16 = new Float32Array(64 * NUM_CH);
@@ -238,13 +252,6 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this.bassPhase = 0.0;
     this.fRootSmooth = 52.0;
     this.bassIntervals = [1.0, 1.0, 1.05946, 1.33484, 1.49831, 2.0];
-
-    this.delayLen = Math.floor(this.fs * 2);
-    this.delayL = new Float32Array(this.delayLen);
-    this.delayR = new Float32Array(this.delayLen);
-    this.delayPtr = 0;
-    this.tap1 = Math.floor(this.fs * 0.3375);
-    this.tap2 = Math.floor(this.fs * 0.2250);
 
     this.tickCounter = 0;
     this.port.onmessage = (e) => {
@@ -328,9 +335,7 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this.alphaBandBase = Math.min(0.02, 1.0 - Math.exp(-1.0 / Math.max(1.0, this.eegFs * 2.0)));
     this.alphaSlope = Math.min(0.10, 1.0 - Math.exp(-1.0 / Math.max(1.0, this.eegFs * 0.25)));
     this.alphaProsp = Math.min(0.12, 1.0 - Math.exp(-1.0 / Math.max(1.0, this.eegFs * 0.12)));
-    this.alphaSensSlow = Math.min(0.08, 1.0 - Math.exp(-1.0 / Math.max(1.0, this.eegFs * 0.35)));
     this.alphaCorip = Math.min(0.35, 1.0 - Math.exp(-1.0 / Math.max(1.0, this.eegFs * 0.025)));
-    this.alphaDipVar = Math.min(0.02, 1.0 - Math.exp(-1.0 / Math.max(1.0, this.eegFs * 4.0)));
     this.alphaAcf = Math.min(0.04, 1.0 - Math.exp(-1.0 / Math.max(1.0, this.eegFs * 1.5)));
     this.alphaTrf = Math.min(0.025, 1.0 - Math.exp(-1.0 / Math.max(1.0, this.eegFs * 3.0)));
     this.alphaEogBase = Math.min(0.02, 1.0 - Math.exp(-1.0 / Math.max(1.0, this.eegFs * 3.0)));
@@ -879,7 +884,7 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     const cosBG = Math.max(-1.0, Math.min(1.0, (wbx * invWb) * (wgx * invWg) + (wby * invWb) * (wgy * invWg)));
     this.waveRelCosBG += (cosBG - this.waveRelCosBG) * 0.08;
 
-    // 5. Full-Rank 120-D Per-Dipole Working Memory Update (ZERO scalar collapse!)
+    // 5. Full-Rank 120-D Per-Dipole Working Memory Update
     let betaNormSq = 1e-6, fastGNormSq = 1e-6;
     for (let d = 0; d < NUM_PAIRS; d++) {
       const vb = this.C_6x120[2 * NUM_PAIRS + d], vfg = this.C_6x120[4 * NUM_PAIRS + d];
@@ -914,35 +919,15 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
       }
     }
 
-    // Extract live 6x120-D slice, 8x120 Theta slice & 4x120 Delta slice for direct audio synthesis
-    for (let d = 0; d < NUM_PAIRS; d++) {
-      for (let b = 0; b < NUM_BANDS; b++) {
-        let accB = 0.0;
-        for (let g = 0; g < G_SLOTS; g++) {
-          const wg = this.wDelta[g];
-          for (let l = 0; l < L_SLOTS; l++) {
-            accB += wg * this.wTheta[l] * this.M_bar[((b * G_SLOTS + g) * L_SLOTS + l) * NUM_PAIRS + d];
-          }
-        }
-        this.audW_6x120[b * NUM_PAIRS + d] += (accB - this.audW_6x120[b * NUM_PAIRS + d]) * 0.14;
-      }
-      for (let l = 0; l < L_SLOTS; l++) {
-        let accL = 0.0;
-        for (let g = 0; g < G_SLOTS; g++) accL += this.wDelta[g] * this.M_word[(g * L_SLOTS + l) * NUM_PAIRS + d];
-        this.audThetaSlice_8x120[l * NUM_PAIRS + d] += (accL - this.audThetaSlice_8x120[l * NUM_PAIRS + d]) * 0.14;
-      }
-      for (let g = 0; g < G_SLOTS; g++) {
-        let accG = 0.0;
-        for (let l = 0; l < L_SLOTS; l++) accG += this.wTheta[l] * this.M_word[(g * L_SLOTS + l) * NUM_PAIRS + d];
-        this.audDeltaSlice_4x120[g * NUM_PAIRS + d] += (accG - this.audDeltaSlice_4x120[g * NUM_PAIRS + d]) * 0.14;
-      }
-    }
-
-    // Update sState_120 in 120-D
+    // Update sState_120 in 120-D using joint (g, l) topological neighbors
     let sNormSq = 1e-6;
     for (let d = 0; d < NUM_PAIRS; d++) {
-      const zp = 0.5 * (this.audThetaSlice_8x120[d] + this.audThetaSlice_8x120[NUM_PAIRS + d]);
-      const zf = 0.5 * (this.audThetaSlice_8x120[6 * NUM_PAIRS + d] + this.audThetaSlice_8x120[7 * NUM_PAIRS + d]);
+      let zp = 0.0, zf = 0.0;
+      for (let g = 0; g < G_SLOTS; g++) {
+        const wg = this.wDelta[g];
+        zp += wg * 0.5 * (this.M_word[(g * L_SLOTS + 0) * NUM_PAIRS + d] + this.M_word[(g * L_SLOTS + 1) * NUM_PAIRS + d]);
+        zf += wg * 0.5 * (this.M_word[(g * L_SLOTS + 6) * NUM_PAIRS + d] + this.M_word[(g * L_SLOTS + 7) * NUM_PAIRS + d]);
+      }
       const sn = this.sState[d] + 0.22 * (zf - zp) + 0.08 * (this.pBeta[d] - this.sState[d]);
       this.sState[d] = sn;
       sNormSq += sn * sn;
@@ -1076,7 +1061,7 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     }
     this.regionPredIdx = bestI;
 
-    // Online Toroidal 16x16 Mahalanobis RDM & 171-model fit (runs every 4th EEG sample to save cycles)
+    // Online Toroidal 16x16 Mahalanobis RDM & 171-model fit (runs every 4th EEG sample)
     if ((this.tickCounter & 3) === 0) {
       for (let d = 0; d < NUM_PAIRS; d++) {
         let m = 0.0;
@@ -1176,6 +1161,7 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     const gIdx = Math.min(3, Math.floor(barP));
     const lIdx = Math.min(7, Math.floor(this.audThPhase * 8.0));
     const step32 = gIdx * 8 + lIdx;
+    const prevDlStep32 = ((gIdx + 3) % 4) * 8 + lIdx;
 
     let bkRaw = 0, bbRaw = 0;
     for (let d = 0; d < 24; d++) {
@@ -1207,57 +1193,103 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     let bestInt = 0, bestScore = -1;
     for (let k = 0; k < 6; k++) {
       let sc = 0;
-      for (let j = 0; j < 6; j++) sc += Math.abs(this.M_bar[(64 + step32) * NUM_PAIRS + k * 6 + j]);
+      for (let j = 0; j < 6; j++) {
+        sc += 0.65 * Math.abs(this.M_bar[(64 + step32) * NUM_PAIRS + k * 6 + j]) +
+              0.35 * Math.abs(this.M_bar[(64 + prevDlStep32) * NUM_PAIRS + k * 6 + j]);
+      }
       if (k === 0) sc += 3.2 * this.styleAssist;
       if (sc > bestScore) { bestScore = sc; bestInt = k; }
     }
-    const targetMult = this.audThPhase > 0.65 ? this.bassIntervals[bestInt] : 1.0;
+    const targetMult = this.audThPhase > 0.55 ? this.bassIntervals[bestInt] : 1.0;
     this.smoothBMult += (targetMult - this.smoothBMult) * 0.10;
 
-    // 2D Toroidal Phase Kernels: Delta (4) x Independent Theta (8)
+    // 1. Exact Joint 2D Toroidal Phase Kernels: W_32(g, l) = w_4(g) * w_8(l)
     const barMid01 = ((this.audBarPhase4 + effDlStep * (N * 0.5)) % 4.0) * 0.25;
     const thMid01 = (this.audThPhase + effThStep * (N * 0.5)) % 1.0;
     let sw4 = 0.0, sw8 = 0.0;
     for (let g = 0; g < G_SLOTS; g++) {
       const dg = ((barMid01 - (g + 0.5) / G_SLOTS + 1.5) % 1.0) - 0.5;
-      this.tmpSlotW4[g] = Math.exp(-28.0 * dg * dg);
+      this.tmpSlotW4[g] = Math.exp(-26.0 * dg * dg);
       sw4 += this.tmpSlotW4[g];
     }
     for (let g = 0; g < G_SLOTS; g++) this.tmpSlotW4[g] /= sw4;
     for (let l = 0; l < L_SLOTS; l++) {
       const dl = ((thMid01 - (l + 0.5) / L_SLOTS + 1.5) % 1.0) - 0.5;
-      this.tmpSlotW8[l] = Math.exp(-44.0 * dl * dl);
+      this.tmpSlotW8[l] = Math.exp(-42.0 * dl * dl);
       sw8 += this.tmpSlotW8[l];
     }
     for (let l = 0; l < L_SLOTS; l++) this.tmpSlotW8[l] /= sw8;
 
-    // Direct 6x120-D Harmonic Lattice (+10 fifth / +-17 octave cross-resonance)
-    const W = this.audW_6x120;
-    for (let d = 0; d < NUM_PAIRS; d++) {
-      this.tmpGamma120[d] = 0.55 * W[4 * NUM_PAIRS + d] + 0.45 * W[3 * NUM_PAIRS + d];
+    for (let g = 0; g < G_SLOTS; g++) {
+      const wg = this.tmpSlotW4[g];
+      for (let l = 0; l < L_SLOTS; l++) {
+        this.tmpW32[g * L_SLOTS + l] = wg * this.tmpSlotW8[l];
+      }
     }
+
+    // 2. Read Joint 2D Toroidal Concept z_now(g, l) AND its 4 Topological Neighbors:
+    // z_th_prev(g, l-1), z_th_next(g, l+1), z_dl_prev(g-1, l)
+    for (let d = 0; d < NUM_PAIRS; d++) {
+      let zNow = 0.0, zThP = 0.0, zThN = 0.0, zDlP = 0.0;
+      for (let s = 0; s < 32; s++) {
+        const w = this.tmpW32[s];
+        if (w < 1e-4) continue;
+        zNow += w * this.M_word[s * NUM_PAIRS + d];
+        zThP += w * this.M_word[this.idxThPrev32[s] * NUM_PAIRS + d];
+        zThN += w * this.M_word[this.idxThNext32[s] * NUM_PAIRS + d];
+        zDlP += w * this.M_word[this.idxDlPrev32[s] * NUM_PAIRS + d];
+      }
+      this.tmpZNow120[d] = zNow;
+      this.tmpZThPrev120[d] = zThP;
+      this.tmpZThNext120[d] = zThN;
+      this.tmpZDlPrev120[d] = zDlP;
+      this.tmpVThFlow120[d] = zThN - zThP;
+      this.tmpVDlFlow120[d] = zNow - zDlP;
+
+      for (let b = 0; b < NUM_BANDS; b++) {
+        let bNow = 0.0, bDlP = 0.0;
+        const bOff = b * 32;
+        for (let s = 0; s < 32; s++) {
+          const w = this.tmpW32[s];
+          if (w < 1e-4) continue;
+          bNow += w * this.M_bar[(bOff + s) * NUM_PAIRS + d];
+          bDlP += w * this.M_bar[(bOff + this.idxDlPrev32[s]) * NUM_PAIRS + d];
+        }
+        this.audW_6x120[b * NUM_PAIRS + d] = bNow;
+        this.audWDlPrev_6x120[b * NUM_PAIRS + d] = bDlP;
+      }
+
+      const sgNow = this.audW_6x120[3 * NUM_PAIRS + d], fgNow = this.audW_6x120[4 * NUM_PAIRS + d];
+      const sgDlP = this.audWDlPrev_6x120[3 * NUM_PAIRS + d], fgDlP = this.audWDlPrev_6x120[4 * NUM_PAIRS + d];
+      this.tmpGamma120[d] = 0.50 * (fgNow + sgNow) + 0.35 * (fgDlP + sgDlP);
+      this.tmpCrossDlLock120[d] = Math.max(-1.0, Math.min(1.0, sgNow * sgDlP + fgNow * fgDlP));
+    }
+
+    // 3. Direct 6x120-D Harmonic Lattice & Cross-Time Dynamical Concept Linking (ZERO Echo Buffer!)
+    const W = this.audW_6x120;
     const raw120 = this.tmpRaw120;
     raw120.fill(0.0);
     let rawMean = 1e-4;
     for (let d = 0; d < NUM_PAIRS; d++) {
-      let thF = 0.0, dlF = 0.0;
-      for (let l = 0; l < L_SLOTS; l++) thF += this.audThetaSlice_8x120[l * NUM_PAIRS + d] * this.tmpSlotW8[l];
-      for (let g = 0; g < G_SLOTS; g++) dlF += this.audDeltaSlice_4x120[g * NUM_PAIRS + d] * this.tmpSlotW4[g];
-      this.tmpThField120[d] = thF;
-      this.tmpDlField120[d] = dlF;
+      const zNow = this.tmpZNow120[d], zThP = this.tmpZThPrev120[d], zThN = this.tmpZThNext120[d], zDlP = this.tmpZDlPrev120[d];
+      const pProsp = 0.5 * (1.0 + this.audProsp120[d]);
+      const zSyllBridge = (1.0 - pProsp) * zThP + pProsp * zThN;
 
       const gUp10 = d >= 10 ? this.tmpGamma120[d - 10] : 0.0;
       const gDn10 = d < (NUM_PAIRS - 10) ? this.tmpGamma120[d + 10] : 0.0;
       const gUp17 = d >= 17 ? this.tmpGamma120[d - 17] : 0.0;
       const gDn17 = d < (NUM_PAIRS - 17) ? this.tmpGamma120[d + 17] : 0.0;
-      const wAb = W[2 * NUM_PAIRS + d], wSg = W[3 * NUM_PAIRS + d], wFg = W[4 * NUM_PAIRS + d], wRip = W[5 * NUM_PAIRS + d];
-      const meaning = Math.abs(wAb) * (0.45 * Math.abs(gUp10 + gDn10) + 0.35 * Math.abs(gUp17 + gDn17)) + Math.abs(wFg * wSg) * 0.60;
+      const wAb = W[2 * NUM_PAIRS + d], wRip = W[5 * NUM_PAIRS + d];
+      const crossDl = Math.max(0.0, this.tmpCrossDlLock120[d]);
+      const crossTh = Math.max(0.0, zNow * zThP);
+
+      const meaning = Math.abs(wAb) * (0.45 * Math.abs(gUp10 + gDn10) + 0.35 * Math.abs(gUp17 + gDn17)) + crossDl * 0.85 + crossTh * 0.65;
       this.tmpMeaning120[d] = meaning;
 
       if (this.mode === 'psytrance' && d < 26) continue;
       const r = (
-        Math.abs(thF) * 0.45 + Math.abs(dlF) * 0.25 + meaning * 0.55 +
-        Math.abs(this.audS[d]) * 0.25 + (this.audBurst[d] + Math.abs(wRip)) * 0.40
+        Math.abs(zNow) * 0.45 + Math.abs(zSyllBridge) * 0.30 + Math.abs(zDlP) * 0.25 +
+        meaning * 0.55 + (this.audBurst[d] + Math.abs(wRip)) * 0.40
       ) * (0.30 + 0.70 * this.audGate120[d]) * (1.0 - 0.40 * this.audClear120[d]);
       raw120[d] = r;
       rawMean += r;
@@ -1267,30 +1299,37 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     const activeOsc = [];
     let envNormSq = 0.55, visFluxAcc = 0.0;
     for (let d = 0; d < NUM_PAIRS; d++) {
-      const sp = Math.min(5.0, Math.pow(Math.max(0.0, raw120[d] / rawMean - 1.25), 2.5));
+      const sp = Math.min(5.0, Math.pow(Math.max(0.0, raw120[d] / rawMean - 1.22), 2.4));
       const prevEnv = this.oscEnv[d];
-      this.oscEnv[d] += (sp - prevEnv) * 0.18;
+      const sustainAlpha = Math.max(0.08, Math.min(0.24, 0.22 - 0.12 * Math.max(0.0, this.tmpCrossDlLock120[d])));
+      this.oscEnv[d] += (sp - prevEnv) * sustainAlpha;
       visFluxAcc += Math.abs(this.oscEnv[d] - prevEnv);
       envNormSq += this.oscEnv[d] * this.oscEnv[d];
       if (this.oscEnv[d] > 0.015) {
-        const wDl = W[d], wTh = W[NUM_PAIRS + d], wAb = W[2 * NUM_PAIRS + d];
-        const wSg = W[3 * NUM_PAIRS + d], wFg = W[4 * NUM_PAIRS + d], wRip = W[5 * NUM_PAIRS + d];
-        const detune = Math.max(-0.06, Math.min(0.06, (0.5 * wDl + 0.5 * wAb) * 0.035));
-        const incCar = this.wModes120[d] * (1.0 + detune);
-        const incMod = this.wModes120[d] * (wTh > 0.15 ? 1.5 : 1.0);
-        const fmIdx = Math.max(0.1, Math.min(2.8, (0.30 + 1.40 * Math.abs(wSg) + 0.90 * this.tmpMeaning120[d]) * (0.5 + 0.5 * Math.abs(this.tmpThField120[d]))));
+        const wTh = W[NUM_PAIRS + d], wSg = W[3 * NUM_PAIRS + d], wRip = W[5 * NUM_PAIRS + d];
+        const vTh = this.tmpVThFlow120[d], vDl = this.tmpVDlFlow120[d];
+        const zNow = this.tmpZNow120[d], zDlP = this.tmpZDlPrev120[d];
+        const pProsp = 0.5 * (1.0 + this.audProsp120[d]);
+        const zBridge = (1.0 - pProsp) * this.tmpZThPrev120[d] + pProsp * this.tmpZThNext120[d];
+
+        const glide = Math.max(-0.07, Math.min(0.07, (vTh * 0.65 + vDl * 0.35) * 0.045));
+        const incCar = this.wModes120[d] * (1.0 + glide);
+        const incMod = this.wModes120[d] * ((this.tmpCrossDlLock120[d] + wTh) > 0.12 ? 1.5 : 1.0);
+        const fmIdx = Math.max(0.1, Math.min(2.8, (0.30 + 1.25 * Math.abs(wSg) + 0.95 * this.tmpMeaning120[d]) * (0.45 + 0.55 * Math.abs(zBridge))));
         const ripCr = Math.max(0.1, Math.min(1.8, 0.15 + 0.95 * (Math.abs(wRip) + 0.5 * this.audBurst[d])));
-        const torusArt = Math.max(0.2, Math.min(2.6, 0.35 + 1.35 * Math.abs(this.tmpThField120[d]) + 0.65 * Math.abs(this.tmpDlField120[d])));
-        const pan = Math.max(-1.0, Math.min(1.0, this.audS[d] * 2.8 + (wFg - wSg) * 1.8 + this.ux120[d] * NUM_PAIRS * 0.45));
+        const torusArt = Math.max(0.2, Math.min(2.7, 0.35 + 1.15 * Math.abs(zNow) + 0.70 * Math.abs(zBridge) + 0.55 * Math.abs(zNow * zDlP)));
+        const pan = Math.max(-1.0, Math.min(1.0, this.audS[d] * 2.2 + vTh * 1.8 + vDl * 1.4 + this.ux120[d] * NUM_PAIRS * 0.40));
         activeOsc.push({
           d, incCar, incMod, fmIdx, ripCr, torusArt,
-          fgPhase: wFg * 2.0, thShift: this.tmpThField120[d] * 1.5,
+          dlPhaseShift: zDlP * 2.1,
+          thPhaseShift: zBridge * 1.8 + vTh * 1.4,
+          vThShift: vTh * 2.0,
           gL: this.oscEnv[d] * 0.5 * (1.0 - pan),
           gR: this.oscEnv[d] * 0.5 * (1.0 + pan)
         });
       }
     }
-    const leadNorm = (0.30 * gate) / Math.sqrt(envNormSq);
+    const leadNorm = (0.36 * gate) / Math.sqrt(envNormSq);
 
     const micIn = (inputs[0] && inputs[0][0]) ? inputs[0][0] : null;
     if (this.mode === 'accompaniment' && micIn) {
@@ -1315,9 +1354,6 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     }
 
     const bInc = this.fRootSmooth * this.smoothBMult * TWO_PI / this.fs;
-    let align120 = 0.0;
-    for (let d = 0; d < NUM_PAIRS; d++) align120 += this.audS[d] * this.pBeta[d];
-    const fb = Math.max(0.10, Math.min(0.65, (0.22 + 0.38 * Math.max(0.0, Math.min(1.0, align120))) * gate));
     let leadBlockEnergy = 0.0;
 
     for (let n = 0; n < N; n++) {
@@ -1332,11 +1368,11 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
         const phM = (this.modPhases[o.d] + o.incMod) % TWO_PI;
         this.oscPhases[o.d] = phC;
         this.modPhases[o.d] = phM;
-        const modSig = Math.sin(phM + o.thShift) * o.fmIdx;
+        const modSig = (Math.sin(phM + o.thPhaseShift) + 0.45 * Math.sin(phM - o.dlPhaseShift)) * o.fmIdx;
         const w = (
-          Math.sin(phC + modSig) * 0.64 +
-          Math.sin(2.0 * phC + o.fgPhase) * (0.34 * o.ripCr) +
-          Math.sin(3.0 * phC - modSig * 0.7) * (0.22 * o.ripCr * o.ripCr)
+          Math.sin(phC + modSig) * 0.66 +
+          Math.sin(2.0 * phC + o.dlPhaseShift) * (0.34 * o.ripCr) +
+          Math.sin(3.0 * phC - o.vThShift) * (0.22 * o.ripCr * o.ripCr)
         ) * o.torusArt;
         wmL += w * o.gL;
         wmR += w * o.gR;
@@ -1372,18 +1408,9 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
         wmR *= (1.0 + 1.5 * this.micOnset);
       }
 
-      const r1 = (this.delayPtr - this.tap1 + this.delayLen) % this.delayLen;
-      const r2 = (this.delayPtr - this.tap2 + this.delayLen) % this.delayLen;
-      const e1L = this.delayL[r1], e1R = this.delayR[r1];
-      const e2L = this.delayL[r2], e2R = this.delayR[r2];
-      this.delayL[this.delayPtr] = Math.tanh(wmL + e1R * fb * 0.65 + e2L * fb * 0.35);
-      this.delayR[this.delayPtr] = Math.tanh(wmR + e1L * fb * 0.65 + e2R * fb * 0.35);
-      this.delayPtr = (this.delayPtr + 1) % this.delayLen;
-      const echoL = e1L * 0.36 + e2L * 0.20;
-      const echoR = e1R * 0.36 + e2R * 0.20;
-      const wetScale = this.mode === 'generator' ? 0.85 : this.wetMix;
-      outL[n] = Math.tanh((foundation + (wmL + echoL) * wetScale) * 1.05) * 0.92;
-      outR[n] = Math.tanh((foundation + (wmR + echoR) * wetScale) * 1.05) * 0.92;
+      const wetScale = this.mode === 'generator' ? 1.05 : (this.wetMix * 1.18);
+      outL[n] = Math.tanh((foundation + wmL * wetScale) * 1.05) * 0.92;
+      outR[n] = Math.tanh((foundation + wmR * wetScale) * 1.05) * 0.92;
     }
 
     // Update endogenous audio & visual transient fluxes for passive 16-ch TRF observer
@@ -1401,16 +1428,6 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this.audThPhase = (this.audThPhase + effThStep * N) % 1.0;
 
     if (this.visActive && (this.tickCounter++ & 7) === 0) {
-      const zPast = new Float32Array(NUM_PAIRS);
-      const zNow = new Float32Array(NUM_PAIRS);
-      const zFut = new Float32Array(NUM_PAIRS);
-      const wDiff = new Float32Array(NUM_PAIRS);
-      for (let d = 0; d < NUM_PAIRS; d++) {
-        zPast[d] = 0.5 * (this.audDeltaSlice_4x120[d] + this.audDeltaSlice_4x120[NUM_PAIRS + d]);
-        zNow[d]  = this.audS[d];
-        zFut[d]  = 0.5 * (this.audThetaSlice_8x120[6 * NUM_PAIRS + d] + this.audThetaSlice_8x120[7 * NUM_PAIRS + d]);
-        wDiff[d] = this.audW_6x120[3 * NUM_PAIRS + d] - this.audW_6x120[4 * NUM_PAIRS + d];
-      }
       this.port.postMessage({
         type: 'vis',
         rDl: this.R_delta,
@@ -1445,11 +1462,11 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
         regionConf: this.regionProbs6[this.regionPredIdx],
         amp120: new Float32Array(this.oscEnv),
         temp120: new Float32Array(this.audProsp120),
-        sag120: wDiff,
+        sag120: new Float32Array(this.tmpVDlFlow120),
         s120: new Float32Array(this.audS),
-        zPast: zPast,
-        zNow: zNow,
-        zFut: zFut
+        zPast: new Float32Array(this.tmpZThPrev120),
+        zNow: new Float32Array(this.tmpZNow120),
+        zFut: new Float32Array(this.tmpZThNext120)
       });
     }
     return true;
@@ -1457,4 +1474,3 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
 }
 
 registerProcessor('neuro-pedal-worklet', NeuroPedalWorklet);
-

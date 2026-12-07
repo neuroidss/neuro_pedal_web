@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>NeuroPedal 23,040-D — Direct 6x120-D Toroidal WM Web</title>
+<title>NeuroPedal 23,040-D — Dual-Gradient WM Psytrance + EEG/WM Bench</title>
 <style>
   :root {
     --bg: #05060a;
@@ -21,13 +21,15 @@
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
     overflow: hidden; user-select: none;
   }
-  #glCanvas {
-    position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; z-index: 1;
+  #glCanvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; z-index: 1; }
+  #debugCanvas {
+    position: fixed; inset: 0; width: 100vw; height: 100vh; display: none; z-index: 8;
+    pointer-events: none; background: rgba(5, 7, 13, 0.90);
   }
   .hud-top {
     position: fixed; top: 10px; left: 10px; right: 10px; z-index: 10;
     display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: flex-start;
-    pointer-events: none; padding-right: 105px;
+    pointer-events: none; padding-right: 175px;
   }
   .pill {
     background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
@@ -40,71 +42,83 @@
     position: fixed; bottom: 10px; left: 10px; right: 10px; z-index: 10;
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
     padding: 10px; backdrop-filter: blur(10px);
-    display: flex; flex-direction: column; gap: 8px;
+    display: flex; flex-direction: column; gap: 6px;
     transition: transform 0.25s ease, opacity 0.25s ease;
   }
   .hud-bottom.hidden { transform: translateY(120%); opacity: 0; pointer-events: none; }
   .btn-row { display: grid; grid-template-columns: 1.3fr 1fr 0.7fr; gap: 6px; }
+  .preset-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
   button, select {
     background: #111827; color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 8px 6px; font-size: 11.5px; font-weight: 600;
+    border-radius: 8px; padding: 7px 6px; font-size: 11px; font-weight: 600;
     font-family: inherit; cursor: pointer; outline: none;
   }
+  button.sm { padding: 5px 4px; font-size: 10.5px; }
   button.primary { background: linear-gradient(135deg, #0d9488, #0284c7); border-color: #38bdf8; color: #fff; }
   button.active { background: var(--accent); color: #041014; border-color: var(--accent); }
   select:disabled, button:disabled { opacity: 0.45; cursor: not-allowed; }
-  .ctrl-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+  .ctrl-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; }
   .slider-row {
-    display: grid; grid-template-columns: 88px 1fr 38px; align-items: center; gap: 8px;
-    font-size: 11px; color: var(--muted);
+    display: grid; grid-template-columns: 124px 1fr 40px; align-items: center; gap: 8px;
+    font-size: 10.5px; color: var(--muted);
   }
+  .slider-row.mastery { color: var(--accent); font-weight: 700; }
   input[type=range] { width: 100%; accent-color: var(--accent); margin: 0; }
   #btnToggleHud {
     position: fixed; top: 10px; right: 10px; z-index: 20;
     padding: 5px 10px; font-size: 11px; background: var(--panel);
   }
-  #logLine {
-    font-size: 10px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  #btnDebug {
+    position: fixed; top: 10px; right: 118px; z-index: 20;
+    padding: 5px 9px; font-size: 11px; background: var(--panel);
   }
+  #logLine { font-size: 10px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 </style>
 </head>
 <body>
 
 <canvas id="glCanvas"></canvas>
+<canvas id="debugCanvas"></canvas>
 
 <div class="hud-top">
   <div class="pill">
-    <span>RΔ <b id="vRdl">0.00</b> (<span id="vBpm">120.0</span> BPM)</span>
-    <span>Rθ <b id="vRth">0.00</b> (<span id="vThHz">5.20</span>Hz | θ/Δ <b id="vThDl">2.60</b>x)</span>
-    <span>Gate <b id="vGate">0.00</b></span>
-    <span>RMS <b id="vRms">0.0</b>µV</span>
+    <span>EEG Δ <b id="vEegDl">2.15</b>Hz (R=<b id="vRdl">0.00</b>)</span>
+    <span>EEG θ <b id="vEegTh">5.80</b>Hz (R=<b id="vRth">0.00</b>)</span>
+    <span>Synth <span class="gold" id="vBpm">138.0</span> BPM</span>
+    <span>RMS <b id="vRms">0.0</b>µV (50Hz:<b id="vHum">0%</b>)</span>
   </div>
   <div class="pill">
     <span>1/f <b id="vEi">1.20</b></span>
+    <span>WM_SNR <span class="gold" id="vSnr">0.00</span></span>
     <span>In <b id="vGIn">0.50</b></span>
     <span>LGA <b id="vLga">90°</b></span>
     <span>FitR <span class="gold" id="vFitR">0.00</span></span>
     <span>HRS <b id="vHrs">+0.00</b></span>
-    <span>CoRip <b id="vCoRip">0.00</b></span>
-    <span>W_bg <b id="vWbg">+0.00</b></span>
+    <span>Deff <span class="gold" id="vDeff">8.0</span></span>
   </div>
   <div class="pill">
     <span>REG <span class="gold" id="vReg">FCz(17%)</span></span>
-    <span>INT <b id="vInt">45ms</b></span>
+    <span>INT <b id="vInt">48ms</b></span>
     <span>AUD <b id="vAud">no 0%</b></span>
     <span>VIS <b id="vVis">no 0%</b></span>
     <span>Drops <b id="vDrops" style="color:#f87171">0</b></span>
   </div>
 </div>
 
+<button id="btnDebug">DEBUG</button>
 <button id="btnToggleHud">HUD</button>
 
 <div class="hud-bottom" id="hudPanel">
-  <div id="logLine">23,040-D Direct 6x120-D Toroidal WM Engine Ready. Tap BLE or DEMO SIM.</div>
+  <div id="logLine">23,040-D Dual-Gradient WM Psytrance + 16-CH EEG/WM Quality Bench Ready.</div>
   <div class="btn-row">
     <button id="btnBle" class="primary">1. CONNECT BLE + AUDIO</button>
-    <button id="btnSim">DEMO SIM (NO EEG)</button>
+    <button id="btnSim">DEMO SIM (PLAY)</button>
     <button id="btnPalette">PALETTE 1</button>
+  </div>
+  <div class="preset-row">
+    <button id="btnPresetSim" class="sm active">🎧 0% Sim WM</button>
+    <button id="btnPresetCo" class="sm">⚡ 50% Co-Pilot</button>
+    <button id="btnPresetBrain" class="sm">🧠 100% Pure Brain</button>
   </div>
   <div class="ctrl-grid">
     <select id="selMode">
@@ -113,37 +127,53 @@
       <option value="accompaniment">Mic Duet</option>
     </select>
     <select id="selStyle">
-      <option value="forest" selected>Forest</option>
-      <option value="psytrance">Psytrance</option>
-      <option value="goa">Goa</option>
-      <option value="techno">Techno</option>
-      <option value="breakbeat">Breakbeat</option>
-      <option value="idm">IDM</option>
-      <option value="freeform">Freeform 0%</option>
+      <option value="forest" selected>Forest 138</option>
+      <option value="psytrance">Full-On</option>
+      <option value="goa">Goa 303</option>
     </select>
     <select id="selPGA">
-      <option value="0">PGA: 1x</option>
-      <option value="2">PGA: 4x</option>
-      <option value="3">PGA: 8x</option>
-      <option value="4">PGA: 16x</option>
-      <option value="5" selected>PGA: 32x</option>
-      <option value="6">PGA: 64x</option>
-      <option value="7">PGA: 128x</option>
+      <option value="0">PGA 1x</option>
+      <option value="1">PGA 2x</option>
+      <option value="2">PGA 4x</option>
+      <option value="3">PGA 8x</option>
+      <option value="4">PGA 16x</option>
+      <option value="5" selected>PGA 32x</option>
+      <option value="6">PGA 64x</option>
+      <option value="7">PGA 128x</option>
     </select>
     <select id="selSPS">
       <option value="7" selected>250 SPS</option>
       <option value="6">500 SPS</option>
     </select>
+    <select id="selMUX">
+      <option value="0" selected>MUX:Norm</option>
+      <option value="1">MUX:Noise</option>
+      <option value="2">MUX:DC</option>
+    </select>
+    <select id="selDCBlock">
+      <option value="15" selected>DCBlk:On</option>
+      <option value="0">DCBlk:Off</option>
+    </select>
+  </div>
+  <div class="slider-row mastery">
+    <span>🧠 Sim WM ↔ Brain:</span>
+    <input id="rngMastery" type="range" min="0" max="1" step="0.02" value="0.00">
+    <span id="lblMastery">0%</span>
   </div>
   <div class="slider-row">
-    <span>Style Assist:</span>
-    <input id="rngAssist" type="range" min="0" max="1" step="0.05" value="0.55">
-    <span id="lblAssist">0.55</span>
+    <span>AI Prior ↔ Brain:</span>
+    <input id="rngEegMix" type="range" min="0" max="1" step="0.02" value="0.00">
+    <span id="lblEegMix">0%</span>
+  </div>
+  <div class="slider-row">
+    <span>Stoch ↔ Brain(0):</span>
+    <input id="rngStoch" type="range" min="0" max="1" step="0.02" value="0.50">
+    <span id="lblStoch">0.50</span>
   </div>
   <div class="slider-row">
     <span>Wet / Lead Mix:</span>
-    <input id="rngWet" type="range" min="0" max="1" step="0.02" value="0.74">
-    <span id="lblWet">0.74</span>
+    <input id="rngWet" type="range" min="0" max="1" step="0.02" value="0.78">
+    <span id="lblWet">0.78</span>
   </div>
 </div>
 
@@ -152,4 +182,3 @@
 <script src="app.js"></script>
 </body>
 </html>
-

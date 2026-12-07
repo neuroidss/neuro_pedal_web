@@ -20,7 +20,6 @@
   let bleDataChar = null, bleCmdChar = null, nativeDeviceId = null;
   let bleConnected = false, isConfiguring = false, isSim = false, debugActive = false;
 
-  // Strictly hardware-confirmed state (NO assumed defaults!)
   let hwVerified = false;
   let currentPGA = 1;
   let currentSPS = 250;
@@ -32,7 +31,6 @@
   const logEl = document.getElementById('logLine');
   function log(msg) { if (!document.hidden) logEl.textContent = msg; }
 
-  // 16-ch Unaltered Raw Oscilloscope (zero clipping, exact Neuro_Test_Bench_PRO scaling)
   const dbgCanvas = document.getElementById('debugCanvas');
   const dbgCtx = dbgCanvas.getContext('2d');
   const SCOPE_LEN = 256;
@@ -61,13 +59,12 @@
     const ctx = dbgCtx;
     ctx.clearRect(0, 0, w, h);
     const topY = Math.round(92 * dpr);
-    const botY = h - Math.round(220 * dpr);
+    const botY = h - Math.round(230 * dpr);
     const usableH = Math.max(200 * dpr, botY - topY);
     const leftW = Math.floor(w * 0.54);
     const rightX = leftW + Math.round(14 * dpr);
     const rightW = w - rightX - Math.round(14 * dpr);
 
-    // 1. LEFT: 16-Channel RAW Unclipped Oscilloscope (window mean centered, honest auto-scale!)
     const rowH = usableH / 16;
     const chMeans = new Float32Array(16);
     const chAcRms = new Float32Array(16);
@@ -115,7 +112,6 @@
       ctx.stroke();
     }
 
-    // 2. TOP-RIGHT: Full 40-Bin 1..100 Hz Log-PSD Spectrum + Live 1/f Curve + 50 Hz Marker
     const sh1 = Math.floor(usableH * 0.34);
     ctx.fillStyle = 'rgba(12,16,26,0.92)';
     ctx.fillRect(rightX, topY, rightW, sh1);
@@ -169,11 +165,10 @@
     ctx.fillStyle = '#9ca3af';
     [1, 10, 20, 30, 50, 70, 90].forEach(function (hz) { ctx.fillText(hz + 'Hz', sx0 + (hz / 100) * sw - 8 * dpr, sy0 + sh + 11 * dpr); });
 
-    // 3. MID-RIGHT: 6 Live Scrolling Filtered Brain Waves
     const by0 = topY + sh1 + 8 * dpr, sh2 = Math.floor(usableH * 0.35);
     ctx.fillStyle = 'rgba(12,16,26,0.92)'; ctx.fillRect(rightX, by0, rightW, sh2);
     ctx.fillStyle = '#e6edf3';
-    ctx.fillText('6 FILTERED BAND WAVEFORMS (Real-Time Dynamics)', rightX + 6 * dpr, by0 + 13 * dpr);
+    ctx.fillText('6 PURE-PHASE BAND WAVES (Unit-Circle P = Z / |Z|)', rightX + 6 * dpr, by0 + 13 * dpr);
     const bNames = ['Δ 1-3Hz', 'θ 4-8Hz', 'α 9-13', 'β 14-29', 'sγ 31-55', 'fγ 58-94'];
     const bCols = ['#60a5fa', '#2ee6a6', '#a78bfa', '#f5b041', '#f472b6', '#fb7185'];
     const bRowH = (sh2 - 18 * dpr) / 6;
@@ -196,7 +191,6 @@
       ctx.stroke();
     }
 
-    // 4. BOT-RIGHT: WM Quality Score (0..100%) + 5 Correlate LEDs + 8 Phrygian Hodge Bars
     const cy0 = by0 + sh2 + 8 * dpr, sh3 = Math.max(70 * dpr, topY + usableH - cy0);
     ctx.fillStyle = 'rgba(12,16,26,0.92)'; ctx.fillRect(rightX, cy0, rightW, sh3);
 
@@ -208,7 +202,7 @@
     const wmQual = Math.round(100 * (0.25 * qContact + 0.20 * qHum + 0.15 * qSlope + 0.20 * qTorus + 0.20 * qSnr));
 
     ctx.fillStyle = wmQual >= 65 ? '#2ee6a6' : (wmQual >= 40 ? '#f5b041' : '#f87171');
-    ctx.fillText('WM QUALITY: ' + wmQual + '% | Fc=' + Math.round(d.acidFc || 0) + 'Hz Note=' + Math.round(d.noteHz || 0) + 'Hz Acc=' + (d.accent || 0).toFixed(2), rightX + 6 * dpr, cy0 + 13 * dpr);
+    ctx.fillText('WM QUALITY: ' + wmQual + '% | Fractal Φ=' + Math.round((d.fractalDepth || 0) * 100) + '% Fc=' + Math.round(d.acidFc || 0) + 'Hz Note=' + Math.round(d.noteHz || 0) + 'Hz', rightX + 6 * dpr, cy0 + 13 * dpr);
 
     const leds = [['CNT', qContact], ['50Hz', qHum], ['1/f', qSlope], ['TORUS', qTorus], ['SNR', qSnr]];
     const lw = (rightW - 12 * dpr) / 5;
@@ -347,6 +341,7 @@
       document.getElementById('vRdl').textContent = d.rDl.toFixed(2);
       document.getElementById('vEegTh').textContent = (d.eegThHz || 5.80).toFixed(2);
       document.getElementById('vRth').textContent = d.rTh.toFixed(2);
+      document.getElementById('vThDl').textContent = (d.thDlRatio || 2.00).toFixed(2);
       document.getElementById('vBpm').textContent = (Math.max(0.5, d.dlHz || 2.3) * 60).toFixed(1);
       document.getElementById('vRms').textContent = d.rms.toFixed(1);
       document.getElementById('vHum').textContent = Math.round((d.hum50 || 0) * 100) + '%';
@@ -379,6 +374,7 @@
       style: document.getElementById('selStyle').value,
       eegMix: parseFloat(document.getElementById('rngEegMix').value),
       stochastic: parseFloat(document.getElementById('rngStoch').value),
+      complexity: parseFloat(document.getElementById('rngComplexity').value),
       wetMix: parseFloat(document.getElementById('rngWet').value),
       useSim: isSim,
       eegFs: currentSPS,
@@ -438,7 +434,6 @@
     return { ok: false, actual: lastVal };
   }
 
-  // Strictly read ACTUAL registers from chip — NEVER assume defaults!
   async function readAndSyncActualHardwareState() {
     const r03 = await readReg(0x03);
     const r04 = await readReg(0x04);
@@ -498,7 +493,6 @@
       if (!rm.ok) okMux = false;
     }
 
-    // Always re-read actual chip state so UI reflects ONLY what is truly set in silicon!
     await readAndSyncActualHardwareState();
     const allOk = rSps.ok && rDc.ok && rG1.ok && rG2.ok && okMux;
     if (!allOk) {
@@ -522,7 +516,6 @@
     let chCount = (buf.length === 51 && buf[50] === 0xC0) ? 16 : ((buf.length === 33 && buf[32] === 0xC0) ? 8 : 0);
     if (!chCount) return;
 
-    // Exact 24-bit signed ADC conversion using chip-verified currentPGA — ZERO clipping/zeroing!
     const scale = (1.2 / currentPGA / 8388607.0) * 1e6;
     const sample16 = new Float32Array(16);
     for (let i = 0; i < chCount; i++) {
@@ -561,7 +554,6 @@
           if (bytes.length === 3 && pendingReadResolve) { pendingReadResolve((bytes[1] << 8) | bytes[2]); pendingReadResolve = null; }
         });
         bleConnected = true;
-        // Read REAL hardware registers first before trusting any PGA/SPS!
         await readAndSyncActualHardwareState();
         await nativeBle.startNotifications({ deviceId: nativeDeviceId, service: SERVICE_UUID, characteristic: DATA_UUID });
         nativeBle.addListener('notification|' + nativeDeviceId + '|' + SERVICE_UUID + '|' + DATA_UUID, function (res) { handleIncomingPacket(hexToBytes(res.value)); });
@@ -580,7 +572,6 @@
         if (v.byteLength === 3 && pendingReadResolve) { pendingReadResolve(v.getUint16(1, false)); pendingReadResolve = null; }
       });
       bleConnected = true;
-      // Read REAL hardware registers first before trusting any PGA/SPS!
       await readAndSyncActualHardwareState();
       await bleDataChar.startNotifications();
       bleDataChar.addEventListener('characteristicvaluechanged', function (e) { handleIncomingPacket(new Uint8Array(e.target.value.buffer)); });
@@ -608,7 +599,7 @@
       document.getElementById('btnSim').classList.toggle('active', isSim);
       if (window.NeuroVis) window.NeuroVis.setLive(isSim || bleConnected);
       syncConfig();
-      log(isSim ? 'SIM PLAYING: Tap DEBUG to inspect unclipped raw EEG, Spectrum & WM!' : 'PAUSED');
+      log(isSim ? 'SIM PLAYING: Sweep Fractal 4.669 Φ to unfold infinite 23,040-D complexity!' : 'PAUSED');
     } catch (err) { log('Audio Error: ' + err.message); }
   };
   document.getElementById('btnPalette').onclick = function () {
@@ -632,6 +623,11 @@
   document.getElementById('btnPresetCo').onclick = function () { setDualGradients(0.50, 0.25, true); };
   document.getElementById('btnPresetBrain').onclick = function () { setDualGradients(1.0, 0.0, true); };
 
+  document.getElementById('rngComplexity').oninput = function (e) {
+    const c = parseFloat(e.target.value);
+    document.getElementById('lblComplexity').textContent = Math.round(c * 100) + '%';
+    syncConfig();
+  };
   document.getElementById('rngMastery').oninput = function (e) {
     const m = parseFloat(e.target.value);
     document.getElementById('lblMastery').textContent = Math.round(m * 100) + '%';

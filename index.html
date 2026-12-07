@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>NeuroPedal 23,040-D — Dual-Gradient WM Psytrance + EEG/WM Bench</title>
+<title>NeuroPedal 23,040-D — Pure Phase ciPLV + Feigenbaum 4.669 Fractal WM Synth</title>
 <style>
   :root {
     --bg: #05060a;
@@ -42,7 +42,7 @@
     position: fixed; bottom: 10px; left: 10px; right: 10px; z-index: 10;
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
     padding: 10px; backdrop-filter: blur(10px);
-    display: flex; flex-direction: column; gap: 6px;
+    display: flex; flex-direction: column; gap: 5px;
     transition: transform 0.25s ease, opacity 0.25s ease;
   }
   .hud-bottom.hidden { transform: translateY(120%); opacity: 0; pointer-events: none; }
@@ -59,10 +59,11 @@
   select:disabled, button:disabled { opacity: 0.45; cursor: not-allowed; }
   .ctrl-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; }
   .slider-row {
-    display: grid; grid-template-columns: 124px 1fr 40px; align-items: center; gap: 8px;
+    display: grid; grid-template-columns: 132px 1fr 42px; align-items: center; gap: 8px;
     font-size: 10.5px; color: var(--muted);
   }
   .slider-row.mastery { color: var(--accent); font-weight: 700; }
+  .slider-row.fractal { color: var(--accent2); font-weight: 700; }
   input[type=range] { width: 100%; accent-color: var(--accent); margin: 0; }
   #btnToggleHud {
     position: fixed; top: 10px; right: 10px; z-index: 20;
@@ -84,6 +85,7 @@
   <div class="pill">
     <span>EEG Δ <b id="vEegDl">2.15</b>Hz (R=<b id="vRdl">0.00</b>)</span>
     <span>EEG θ <b id="vEegTh">5.80</b>Hz (R=<b id="vRth">0.00</b>)</span>
+    <span>θ/Δ <span class="gold" id="vThDl">2.00</span>x</span>
     <span>Synth <span class="gold" id="vBpm">138.0</span> BPM</span>
     <span>RMS <b id="vRms">0.0</b>µV (50Hz:<b id="vHum">0%</b>)</span>
   </div>
@@ -109,7 +111,7 @@
 <button id="btnToggleHud">HUD</button>
 
 <div class="hud-bottom" id="hudPanel">
-  <div id="logLine">23,040-D Dual-Gradient WM Psytrance + 16-CH EEG/WM Quality Bench Ready.</div>
+  <div id="logLine">23,040-D Pure-Phase ciPLV + Feigenbaum 4.669 Fractal WM Synth Ready.</div>
   <div class="btn-row">
     <button id="btnBle" class="primary">1. CONNECT BLE + AUDIO</button>
     <button id="btnSim">DEMO SIM (PLAY)</button>
@@ -154,6 +156,11 @@
       <option value="15" selected>DCBlk:On</option>
       <option value="0">DCBlk:Off</option>
     </select>
+  </div>
+  <div class="slider-row fractal">
+    <span>🌀 Fractal 4.669 Φ:</span>
+    <input id="rngComplexity" type="range" min="0" max="1" step="0.02" value="0.35">
+    <span id="lblComplexity">35%</span>
   </div>
   <div class="slider-row mastery">
     <span>🧠 Sim WM ↔ Brain:</span>

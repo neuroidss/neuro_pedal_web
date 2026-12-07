@@ -6,6 +6,7 @@ export const BINS_PER_GROUP = 8;
 export const NUM_FREQS = 48;
 export const G_SLOTS = 4;
 export const L_SLOTS = 8;
+export const NUM_SLOTS = 32;
 export const TWO_PI = 2.0 * Math.PI;
 
 export const COORDS_X16 = new Float32Array([
@@ -84,7 +85,7 @@ export class WMCore {
   constructor(eegFs = 250.0, mainsHz = 50.0) {
     this.eegFs = eegFs;
     this.mainsHz = mainsHz;
-    this.railUv = 0.98 * 1.2 * 1e6; // Read-only ADC rail threshold (updated from real confirmed PGA)
+    this.railUv = 0.98 * 1.2 * 1e6;
     this.simStep = 0;
     this.tick = 0;
 
@@ -94,14 +95,18 @@ export class WMCore {
     for (let i = 0; i < NUM_CH; i++) for (let j = i + 1; j < NUM_CH; j++) { this.pairI[p] = i; this.pairJ[p] = j; p++; }
 
     this.ux120 = new Float32Array(NUM_PAIRS);
+    this.uy120 = new Float32Array(NUM_PAIRS);
     this.ux136 = new Float32Array(NUM_PAIRS_136);
     this.uy136 = new Float32Array(NUM_PAIRS_136);
     this.curlW136 = new Float32Array(NUM_PAIRS_136);
+    this.dipPan120 = new Float32Array(NUM_PAIRS);
     for (let d = 0; d < NUM_PAIRS; d++) {
       const ci = this.pairI[d], cj = this.pairJ[d];
       const dx = COORDS_X16[cj] - COORDS_X16[ci], dy = COORDS_Y16[cj] - COORDS_Y16[ci];
       const dist = Math.sqrt(dx * dx + dy * dy + 1e-6);
       this.ux120[d] = (dx / dist) * 0.45;
+      this.uy120[d] = (dy / dist) * 0.45;
+      this.dipPan120[d] = Math.max(-0.88, Math.min(0.88, (0.5 * (COORDS_X16[ci] + COORDS_X16[cj])) / 10.5));
       this.ux136[d] = (dx / dist) / NUM_PAIRS_136;
       this.uy136[d] = (dy / dist) / NUM_PAIRS_136;
       this.curlW136[d] = ((COORDS_X16[ci] * dy - COORDS_Y16[ci] * dx) / 100.0) / NUM_PAIRS_136;
@@ -133,37 +138,44 @@ export class WMCore {
     this.chTrfVar16 = new Float32Array(NUM_CH).fill(100.0);
     this.chRms16 = new Float32Array(NUM_CH);
     this.chSat16 = new Uint8Array(NUM_CH);
-    this.lastRaw16 = new Float32Array(NUM_CH); // 100% untouched raw ADC signal in uV!
+    this.lastRaw16 = new Float32Array(NUM_CH);
     this.psd48Ema = new Float32Array(NUM_FREQS).fill(1e-4);
     this.bandWave6 = new Float32Array(6);
     this.tmpXAc = new Float32Array(NUM_CH);
     this.tmpXTrf16 = new Float32Array(NUM_CH);
     this.tmpSimOut = new Float32Array(NUM_CH);
-    this.tmpPsd48x16 = new Float32Array(NUM_FREQS * NUM_CH);
     this.tmpPsd48 = new Float32Array(NUM_FREQS);
+    this.tmpPlv48 = new Float32Array(NUM_FREQS);
     this.tmpSubW = new Float32Array(NUM_FREQS);
-    this.tmpLp4x16 = new Float32Array(4 * NUM_CH);
     this.paPos12 = new Float32Array(12); this.paNeg12 = new Float32Array(12);
     this.pvPos12 = new Float32Array(12); this.pvNeg12 = new Float32Array(12);
 
+    // 100% Pure Phase ciPLV Tensors (NO amplitude gating!)
     this.C_6x120 = new Float32Array(NUM_BANDS * NUM_PAIRS);
     this.C_ref_6x16 = new Float32Array(NUM_BANDS * NUM_CH);
     this.M_bar = new Float32Array(NUM_BANDS * G_SLOTS * L_SLOTS * NUM_PAIRS);
     this.M_word = new Float32Array(G_SLOTS * L_SLOTS * NUM_PAIRS);
-    this.dipLogP4x120 = new Float32Array(4 * NUM_PAIRS);
-    this.dipOscMean4x120 = new Float32Array(4 * NUM_PAIRS);
-    this.dipOscVar4x120 = new Float32Array(4 * NUM_PAIRS).fill(0.25);
+
+    // Stationary Causal 32-Slot Cascade (Slot 31 = NOW, Slot 0 = Downbeat Anchor -500ms)
+    this.causalCascades = new Float32Array(NUM_SLOTS);
+    for (let s = 0; s < NUM_SLOTS; s++) {
+      // Smooth causal time constants from 600ms (s=0) down to 8ms (s=31)
+      const tauSec = 0.008 * Math.pow(0.600 / 0.008, (31 - s) / 31.0);
+      this.causalCascades[s] = Math.min(0.85, 1.0 - Math.exp(-1.0 / (250.0 * tauSec)));
+    }
+
+    this.dipPhaseCoh4x120 = new Float32Array(4 * NUM_PAIRS);
+    this.dipPhaseMean4x120 = new Float32Array(4 * NUM_PAIRS);
+    this.dipPhaseVar4x120 = new Float32Array(4 * NUM_PAIRS).fill(0.08);
     this.gateIn120 = new Float32Array(NUM_PAIRS).fill(0.5);
     this.clearOut120 = new Float32Array(NUM_PAIRS);
     this.prosp120 = new Float32Array(NUM_PAIRS);
     this.sState = new Float32Array(NUM_PAIRS).fill(1.0 / Math.sqrt(NUM_PAIRS));
     this.pBeta = new Float32Array(NUM_PAIRS).fill(1.0 / Math.sqrt(NUM_PAIRS));
-    this.ripLogMean16 = new Float32Array(NUM_CH).fill(-6.0);
-    this.ripLogVar16 = new Float32Array(NUM_CH).fill(0.5);
-    this.flankLogMean16 = new Float32Array(NUM_CH).fill(-6.0);
-    this.flankLogVar16 = new Float32Array(NUM_CH).fill(0.5);
-    this.coripCh16 = new Float32Array(NUM_CH);
     this.tmpRipPlv120 = new Float32Array(NUM_PAIRS);
+    this.tmpFlankPlv120 = new Float32Array(NUM_PAIRS);
+    this.ripCohMean120 = new Float32Array(NUM_PAIRS).fill(0.15);
+    this.ripCohVar120 = new Float32Array(NUM_PAIRS).fill(0.05);
     this.burstZ = new Float32Array(NUM_PAIRS);
 
     this.bandLogPEma6 = new Float32Array(6);
@@ -181,6 +193,10 @@ export class WMCore {
     this.visTrfPos12x16 = new Float32Array(12 * NUM_CH);
     this.visTrfNeg12x16 = new Float32Array(12 * NUM_CH);
     this.regionProbs6 = new Float32Array(6).fill(1.0 / 6.0);
+
+    this.prevPDlRe = 1.0; this.prevPDlIm = 0.0;
+    this.prevPThRe = 1.0; this.prevPThIm = 0.0;
+    this.thDlRatio = 2.5;
 
     this.satCount = 0; this.refGndAsym = 0.0; this.rmsRawUv = 0.0; this.rmsUv = 0.0; this.hum50Ratio = 0.0;
     this.aperiodicSlope = 1.2; this.wmGateIn = 0.5; this.wmClearOut = 0.0; this.prospMode = 0.0;
@@ -214,10 +230,11 @@ export class WMCore {
     this.R_delta = 0.0; this.R_theta = 0.0; this.coherenceGate = 0.0;
     this.dlFreqHz = 2.15; this.thFreqHz = 5.80; this.dlPhase01 = 0.0; this.thPhase01 = 0.0;
 
-    this.cosMu = new Float32Array(G_SLOTS); this.sinMu = new Float32Array(G_SLOTS);
-    for (let g = 0; g < G_SLOTS; g++) { const a = TWO_PI * g / G_SLOTS; this.cosMu[g] = Math.cos(a); this.sinMu[g] = Math.sin(a); }
-    this.cosNu = new Float32Array(L_SLOTS); this.sinNu = new Float32Array(L_SLOTS);
-    for (let l = 0; l < L_SLOTS; l++) { const a = TWO_PI * l / L_SLOTS; this.cosNu[l] = Math.cos(a); this.sinNu[l] = Math.sin(a); }
+    // Update stationary causal cascade alphas for new sampling rate fs
+    for (let s = 0; s < NUM_SLOTS; s++) {
+      const tauSec = 0.008 * Math.pow(0.550 / 0.008, (31 - s) / 31.0);
+      this.causalCascades[s] = Math.min(0.85, 1.0 - Math.exp(-1.0 / Math.max(1.0, fs * tauSec)));
+    }
     this.wDelta = new Float32Array(G_SLOTS).fill(0.25);
     this.wTheta = new Float32Array(L_SLOTS).fill(0.125);
 
@@ -225,10 +242,10 @@ export class WMCore {
     this.alphaDc = 1.0 - Math.exp(-TWO_PI * 0.5 / fs);
     this.alphaLp25 = Math.min(0.40, 1.0 - Math.exp(-TWO_PI * 2.8 / fs));
     this.alphaLp30 = Math.min(0.65, 1.0 - Math.exp(-TWO_PI * 28.0 / fs));
-    this.etaWrite = aTau(0.025, 0.45); this.etaClear = aTau(0.180, 0.12);
-    this.alphaBurst = aTau(0.80, 0.06); this.alphaBandEnv = aTau(0.030, 0.20);
+    this.etaWrite = aTau(0.018, 0.55); this.etaClear = aTau(0.180, 0.12);
+    this.alphaBurst = aTau(0.80, 0.06); this.alphaBandEnv = aTau(0.025, 0.25);
     this.alphaBandBase = aTau(2.0, 0.02); this.alphaSlope = aTau(0.25, 0.10);
-    this.alphaProsp = aTau(0.12, 0.12); this.alphaCorip = aTau(0.025, 0.35);
+    this.alphaProsp = aTau(0.06, 0.22); this.alphaCorip = aTau(0.020, 0.40);
     this.alphaAcf = aTau(1.5, 0.04); this.alphaTrf = aTau(3.0, 0.025);
     this.alphaEogBase = aTau(3.0, 0.02); this.alphaEogIdx = aTau(4.0, 0.02);
     this.alphaRegion = aTau(1.5, 0.03);
@@ -264,7 +281,7 @@ export class WMCore {
     this.cRot = new Float32Array(NUM_FREQS); this.sRot = new Float32Array(NUM_FREQS);
     this.gIn = new Float32Array(NUM_FREQS); this.enbwGain48 = new Float32Array(NUM_FREQS);
     this.alphaPsi = new Float32Array(NUM_FREQS);
-    const taus = [0.110, 0.060, 0.040, 0.025, 0.020, 0.018];
+    const taus = [0.090, 0.045, 0.032, 0.020, 0.016, 0.014];
     for (let f = 0; f < NUM_FREQS; f++) {
       const w = TWO_PI * freqs[f] / fs, r = Math.min(0.9993, Math.max(0.5, Math.exp(-Math.PI * bws[f] / fs)));
       this.cRot[f] = r * Math.cos(w); this.sRot[f] = r * Math.sin(w);
@@ -317,7 +334,7 @@ export class WMCore {
   synthSimEeg() {
     const t = (this.simStep++) / this.eegFs;
     const phiDl = TWO_PI * (2.25 * t + 0.08 * Math.sin(TWO_PI * 0.05 * t));
-    const phiTh = 2.0 * phiDl;
+    const phiTh = 2.6 * phiDl;
     const betaEnv = 0.45 + 0.55 * Math.max(0, -Math.cos(0.5 * phiDl));
     const gammaGate = 1.0 - 0.50 * betaEnv;
     const rot = Math.sin(TWO_PI * 0.09 * t);
@@ -336,8 +353,7 @@ export class WMCore {
   }
 
   step(x16, audioOnsetFlux, visOnsetFlux, visActive) {
-    // STRICT SCIENTIFIC DATA INTEGRITY:
-    // Save 100% unaltered raw ADC signal (x16). NEVER zero, clip, or mute any channel!
+    // 1. Preserve 100% unaltered raw ADC signal in lastRaw16 (Zero clipping/zeroing!)
     let meanAc = 0.0, rawSqSum = 0.0, sqSum = 0.0, humSqSum = 0.0, satCnt = 0;
     const xAc = this.tmpXAc, xTrf = this.tmpXTrf16;
     const n50 = this.n50, n100 = this.n100, rail = this.railUv;
@@ -345,17 +361,13 @@ export class WMCore {
     for (let c = 0; c < NUM_CH; c++) {
       const raw = x16[c];
       this.lastRaw16[c] = raw;
-
-      // Read-only ADC rail diagnostic flag (does NOT alter signal!)
       const isSat = Math.abs(raw) >= rail ? 1 : 0;
-      this.chSat16[c] = isSat;
-      satCnt += isSat;
+      this.chSat16[c] = isSat; satCnt += isSat;
 
       this.dcState[c] += (raw - this.dcState[c]) * this.alphaDc;
       const rawAc = raw - this.dcState[c];
       rawSqSum += rawAc * rawAc;
 
-      // Analysis-only 50 Hz + 100 Hz IIR Notch (raw signal in lastRaw16 remains 100% untouched)
       const y50 = n50.b0 * rawAc + this.n50z1[c];
       this.n50z1[c] = n50.b1 * rawAc - n50.a1 * y50 + this.n50z2[c];
       this.n50z2[c] = n50.b2 * rawAc - n50.a2 * y50;
@@ -401,6 +413,7 @@ export class WMCore {
     }
     this.intTauMs += (Math.max(5.0, Math.min(140.0, intMsNow)) - this.intTauMs) * 0.05;
 
+    // 2. 100% Pure Phase Kuramoto Delta & Theta PLLs + Instantaneous Phase Velocity Frequency Estimation
     const autoInv = 1.0 / (Math.max(8.0, this.rmsUv) * 1.5);
     let dlKRe = 0, dlKIm = 0, thKRe = 0, thKIm = 0, dlM2S = 0;
     for (let c = 0; c < NUM_CH; c++) {
@@ -410,57 +423,78 @@ export class WMCore {
       const ndi = this.dlS * this.zDlRe[c] + this.dlC * this.zDlIm[c];
       this.zDlRe[c] = ndr; this.zDlIm[c] = ndi;
       const dm2 = ndr * ndr + ndi * ndi; dlM2S += dm2;
-      const invD = 1.0 / Math.sqrt(dm2 + 1e-8); dlKRe += ndr * invD; dlKIm += ndi * invD;
+      // Project strictly onto unit circle P = Z / |Z| (ZERO amplitude!)
+      const invD = 1.0 / Math.sqrt(dm2 + 1e-12); dlKRe += ndr * invD; dlKIm += ndi * invD;
+
       const ntr = this.thC * this.zThRe[c] - this.thS * this.zThIm[c] + this.thG * xth;
       const nti = this.thS * this.zThRe[c] + this.thC * this.zThIm[c];
       this.zThRe[c] = ntr; this.zThIm[c] = nti;
-      const invT = 1.0 / Math.sqrt(ntr * ntr + nti * nti + 1e-8); thKRe += ntr * invT; thKIm += nti * invT;
+      const invT = 1.0 / Math.sqrt(ntr * ntr + nti * nti + 1e-12); thKRe += ntr * invT; thKIm += nti * invT;
     }
     dlKRe /= NUM_CH; dlKIm /= NUM_CH; thKRe /= NUM_CH; thKIm /= NUM_CH;
-    const rDlN = Math.min(1.0, Math.sqrt(dlKRe * dlKRe + dlKIm * dlKIm + 1e-8));
-    const rThN = Math.min(1.0, Math.sqrt(thKRe * thKRe + thKIm * thKIm + 1e-8));
-    const pDlR = dlKRe / (rDlN + 1e-6), pDlI = dlKIm / (rDlN + 1e-6), pThR = thKRe / (rThN + 1e-6), pThI = thKIm / (rThN + 1e-6);
+    const rDlN = Math.min(1.0, Math.sqrt(dlKRe * dlKRe + dlKIm * dlKIm + 1e-12));
+    const rThN = Math.min(1.0, Math.sqrt(thKRe * thKRe + thKIm * thKIm + 1e-12));
+    const pDlR = dlKRe / (rDlN + 1e-6), pDlI = dlKIm / (rDlN + 1e-6);
+    const pThR = thKRe / (rThN + 1e-6), pThI = thKIm / (rThN + 1e-6);
 
-    this.R_delta += (rDlN - this.R_delta) * 0.05; this.R_theta += (rThN - this.R_theta) * 0.05;
-    this.coherenceGate += (Math.min(1.0, Math.max(0.0, Math.sqrt(this.R_delta * this.R_theta + 1e-6) * 1.45 - 0.12)) * Math.tanh(this.rmsUv * 0.15) - this.coherenceGate) * 0.08;
+    // Pure phase-derivative frequency estimation: d(phi)/dt = arg(P(t) * P*(t-1)) * fs / 2pi
+    const dPhiDl = Math.atan2(pDlI * this.prevPDlRe - pDlR * this.prevPDlIm, pDlR * this.prevPDlRe + pDlI * this.prevPDlIm);
+    const dPhiTh = Math.atan2(pThI * this.prevPThRe - pThR * this.prevPThIm, pThR * this.prevPThRe + pThI * this.prevPThIm);
+    this.prevPDlRe = pDlR; this.prevPDlIm = pDlI;
+    this.prevPThRe = pThR; this.prevPThIm = pThI;
+
+    const instDlHz = Math.max(0.8, Math.min(3.5, Math.abs(dPhiDl) * this.eegFs / TWO_PI));
+    const instThHz = Math.max(3.5, Math.min(9.5, Math.abs(dPhiTh) * this.eegFs / TWO_PI));
+
+    this.R_delta += (rDlN - this.R_delta) * 0.05;
+    this.R_theta += (rThN - this.R_theta) * 0.05;
+    this.coherenceGate += (Math.min(1.0, Math.max(0.0, Math.sqrt(this.R_delta * this.R_theta + 1e-6) * 1.55 - 0.08)) - this.coherenceGate) * 0.08;
     const eogA = Math.sqrt(dlM2S / NUM_CH + 1e-8);
     this.eogBase += (eogA - this.eogBase) * this.alphaEogBase;
     this.eogIndex += (Math.min(1.0, Math.max(0.0, (eogA / (this.eogBase + 1e-4)) - 1.85) * (1.0 / (1.0 + Math.exp(-5.0 * (rDlN - 0.70)))) * Math.tanh(this.rmsUv / 42.0)) - this.eogIndex) * this.alphaEogIdx;
 
+    // 3. 48x16 Resonator Bank -> Project strictly onto unit circle P = Z / |Z|
     this.tmpPsd48.fill(0.0);
-    for (let c = 0; c < NUM_CH; c++) {
-      const xin = Math.tanh((xAc[c] - meanAc) * autoInv * 1.2);
-      for (let f = 0; f < NUM_FREQS; f++) {
-        const idx = f * NUM_CH + c;
-        const nr = this.cRot[f] * this.zRe[idx] - this.sRot[f] * this.zIm[idx] + this.gIn[f] * xin;
-        const ni = this.sRot[f] * this.zRe[idx] + this.cRot[f] * this.zIm[idx];
-        this.zRe[idx] = nr; this.zIm[idx] = ni;
-        const m2 = nr * nr + ni * ni, psd = m2 / this.enbwGain48[f];
-        this.tmpPsd48x16[idx] = psd; this.tmpPsd48[f] += psd;
-        const inv = 1.0 / Math.sqrt(m2 + 1e-8);
-        this.pRe[idx] = nr * inv; this.pIm[idx] = ni * inv;
-      }
-    }
+    this.tmpPlv48.fill(0.0);
     for (let f = 0; f < NUM_FREQS; f++) {
-      this.tmpPsd48[f] /= NUM_CH;
+      let sumPRe = 0.0, sumPIm = 0.0, sumPsd = 0.0;
+      const cf = this.cRot[f], sf = this.sRot[f], gf = this.gIn[f], eg = this.enbwGain48[f];
+      for (let c = 0; c < NUM_CH; c++) {
+        const xin = Math.tanh((xAc[c] - meanAc) * autoInv * 1.2);
+        const idx = f * NUM_CH + c;
+        const nr = cf * this.zRe[idx] - sf * this.zIm[idx] + gf * xin;
+        const ni = sf * this.zRe[idx] + cf * this.zIm[idx];
+        this.zRe[idx] = nr; this.zIm[idx] = ni;
+        const m2 = nr * nr + ni * ni;
+        sumPsd += m2 / eg;
+        const inv = 1.0 / Math.sqrt(m2 + 1e-12);
+        const pr = nr * inv, pi = ni * inv;
+        this.pRe[idx] = pr; this.pIm[idx] = pi;
+        sumPRe += pr; sumPIm += pi;
+      }
+      this.tmpPsd48[f] = sumPsd / NUM_CH;
       this.psd48Ema[f] += (this.tmpPsd48[f] - this.psd48Ema[f]) * 0.08;
+      // Pure Phase Kuramoto Synchronization per frequency bin f (ZERO amplitude!)
+      this.tmpPlv48[f] = Math.sqrt(sumPRe * sumPRe + sumPIm * sumPIm) / NUM_CH;
     }
 
     const bRanges = [[0, 8], [8, 16], [16, 19], [19, 24], [24, 32], [32, 40]];
     for (let b = 0; b < 6; b++) {
       let sW = 0, cnt = 0;
       for (let f = bRanges[b][0]; f < bRanges[b][1]; f++) {
-        for (let c = 0; c < NUM_CH; c++) { sW += this.zRe[f * NUM_CH + c]; cnt++; }
+        for (let c = 0; c < NUM_CH; c++) { sW += this.pRe[f * NUM_CH + c]; cnt++; }
       }
       this.bandWave6[b] = sW / cnt;
     }
 
+    // Weight sub-bins strictly by pure Phase Locking Value tmpPlv48 (NOT amplitude!)
     for (let b = 0; b < NUM_BANDS; b++) {
       let bs = 0.0; const fb = b * BINS_PER_GROUP;
-      for (let k = 0; k < BINS_PER_GROUP; k++) bs += this.tmpPsd48[fb + k];
-      for (let k = 0; k < BINS_PER_GROUP; k++) this.tmpSubW[fb + k] = (this.tmpPsd48[fb + k] + 1e-7) / (bs + 8e-7);
+      for (let k = 0; k < BINS_PER_GROUP; k++) bs += this.tmpPlv48[fb + k];
+      for (let k = 0; k < BINS_PER_GROUP; k++) this.tmpSubW[fb + k] = (this.tmpPlv48[fb + k] + 1e-5) / (bs + 8e-5);
     }
 
+    // Diagnostic PSD spectrum (kept read-only for DEBUG scope 1/f plot)
     let pDl = 0, pTh = 0, pAl = 0, pBe = 0, pSg = 0, pFg = 0;
     for (let i = 0; i < 8; i++) { pDl += this.tmpPsd48[i]; pTh += this.tmpPsd48[8 + i]; pSg += this.tmpPsd48[24 + i]; pFg += this.tmpPsd48[32 + i]; }
     for (let i = 16; i < 19; i++) pAl += this.tmpPsd48[i];
@@ -471,71 +505,26 @@ export class WMCore {
     lm6 /= 6.0; this.aperiodicSlope += (Math.max(-1.0, Math.min(4.5, slR)) - this.aperiodicSlope) * this.alphaSlope;
     for (let b = 0; b < 6; b++) this.bandBumps6[b] = Math.max(0.0, this.bandLogPEma6[b] - (lm6 - this.aperiodicSlope * this.xF6[b]));
 
+    // Pure Phase-Coherence Peak Frequency Estimation for Delta & Theta (NO amplitude bias!)
     let dlWS = 0, dlFS = 0, thWS = 0, thFS = 0;
     for (let i = 0; i < 8; i++) {
-      const fD = Math.log(this.tmpPsd48[i] + 1e-7) - (lm6 - this.aperiodicSlope * this.xF24[i]);
-      const wD = Math.exp(Math.max(-10, Math.min(10, fD * 3.5))); dlWS += wD; dlFS += wD * this.freqs24[i];
-      const fT = Math.log(this.tmpPsd48[8 + i] + 1e-7) - (lm6 - this.aperiodicSlope * this.xF24[8 + i]);
-      const wT = Math.exp(Math.max(-10, Math.min(10, fT * 3.5))); thWS += wT; thFS += wT * this.freqs24[8 + i];
+      const wD = Math.exp(this.tmpPlv48[i] * 5.0); dlWS += wD; dlFS += wD * this.freqs24[i];
+      const wT = Math.exp(this.tmpPlv48[8 + i] * 5.0); thWS += wT; thFS += wT * this.freqs24[8 + i];
     }
-    this.dlFreqHz += (Math.max(1.1, Math.min(3.4, dlFS / (dlWS + 1e-8))) - this.dlFreqHz) * 0.025;
-    this.thFreqHz += (Math.max(3.8, Math.min(8.4, thFS / (thWS + 1e-8))) - this.thFreqHz) * 0.030;
+    const plvDlHz = dlFS / (dlWS + 1e-8), plvThHz = thFS / (thWS + 1e-8);
+    this.dlFreqHz += (Math.max(0.9, Math.min(3.4, 0.65 * plvDlHz + 0.35 * instDlHz)) - this.dlFreqHz) * 0.035;
+    this.thFreqHz += (Math.max(3.8, Math.min(8.6, 0.65 * plvThHz + 0.35 * instThHz)) - this.thFreqHz) * 0.040;
+    // Live Dynamic Theta-per-Delta Ratio (unbounded 1.5 .. 8.0+ Thetas per Delta!)
+    this.thDlRatio += (Math.max(1.5, Math.min(8.0, this.thFreqHz / Math.max(0.8, this.dlFreqHz))) - this.thDlRatio) * 0.05;
 
     const da = this.dlPhase01 * TWO_PI, ta = this.thPhase01 * TWO_PI;
-    this.dlPhase01 = ((this.dlPhase01 + this.dlFreqHz / this.eegFs + 0.045 * this.R_delta * (pDlI * Math.cos(da) - pDlR * Math.sin(da))) % 1.0 + 1.0) % 1.0;
-    this.thPhase01 = ((this.thPhase01 + this.thFreqHz / this.eegFs + 0.060 * this.R_theta * (pThI * Math.cos(ta) - pThR * Math.sin(ta))) % 1.0 + 1.0) % 1.0;
+    this.dlPhase01 = ((this.dlPhase01 + this.dlFreqHz / this.eegFs + 0.055 * this.R_delta * (pDlI * Math.cos(da) - pDlR * Math.sin(da))) % 1.0 + 1.0) % 1.0;
+    this.thPhase01 = ((this.thPhase01 + this.thFreqHz / this.eegFs + 0.075 * this.R_theta * (pThI * Math.cos(ta) - pThR * Math.sin(ta))) % 1.0 + 1.0) % 1.0;
 
-    const dcP = Math.cos(this.dlPhase01 * TWO_PI), dsP = Math.sin(this.dlPhase01 * TWO_PI);
-    const tcP = Math.cos(this.thPhase01 * TWO_PI), tsP = Math.sin(this.thPhase01 * TWO_PI);
-    let sWD = 0, sWT = 0;
-    for (let g = 0; g < G_SLOTS; g++) { this.wDelta[g] = Math.exp(3.5 * (dcP * this.cosMu[g] + dsP * this.sinMu[g])); sWD += this.wDelta[g]; }
-    for (let g = 0; g < G_SLOTS; g++) this.wDelta[g] /= sWD;
-    for (let l = 0; l < L_SLOTS; l++) { this.wTheta[l] = Math.exp(4.0 * (tcP * this.cosNu[l] + tsP * this.sinNu[l])); sWT += this.wTheta[l]; }
-    for (let l = 0; l < L_SLOTS; l++) this.wTheta[l] /= sWT;
-
-    for (let c = 0; c < NUM_CH; c++) {
-      let cAl = 0, cBe = 0, cSg = 0, cFg = 0;
-      for (let f = 16; f < 19; f++) cAl += this.tmpPsd48x16[f * NUM_CH + c];
-      for (let f = 19; f < 24; f++) cBe += this.tmpPsd48x16[f * NUM_CH + c];
-      for (let f = 24; f < 32; f++) cSg += this.tmpPsd48x16[f * NUM_CH + c];
-      for (let f = 32; f < 40; f++) cFg += this.tmpPsd48x16[f * NUM_CH + c];
-      this.tmpLp4x16[c] = Math.log(cAl / 3 + 1e-7); this.tmpLp4x16[NUM_CH + c] = Math.log(cBe / 5 + 1e-7);
-      this.tmpLp4x16[2 * NUM_CH + c] = Math.log(cSg / 8 + 1e-7); this.tmpLp4x16[3 * NUM_CH + c] = Math.log(cFg / 8 + 1e-7);
-    }
-
-    let gS = 0, cS = 0, pS = 0;
-    for (let d = 0; d < NUM_PAIRS; d++) {
-      const ci = this.pairI[d], cj = this.pairJ[d]; let m4 = 0.0;
-      for (let k = 0; k < 4; k++) {
-        const idx = k * NUM_PAIRS + d;
-        this.dipLogP4x120[idx] += (0.5 * (this.tmpLp4x16[k * NUM_CH + ci] + this.tmpLp4x16[k * NUM_CH + cj]) - this.dipLogP4x120[idx]) * this.alphaBandEnv;
-        m4 += this.dipLogP4x120[idx];
-      }
-      m4 *= 0.25; let zAl = 0, zBe = 0, zSg = 0, zFg = 0;
-      for (let k = 0; k < 4; k++) {
-        const idx = k * NUM_PAIRS + d, df = (this.dipLogP4x120[idx] - m4) - this.dipOscMean4x120[idx];
-        this.dipOscMean4x120[idx] += df * this.alphaBandBase; this.dipOscVar4x120[idx] += (df * df - this.dipOscVar4x120[idx]) * this.alphaBandBase;
-        const z = Math.max(-3.5, Math.min(3.5, df / Math.sqrt(this.dipOscVar4x120[idx] + 0.05)));
-        if (k === 0) zAl = z; else if (k === 1) zBe = z; else if (k === 2) zSg = z; else zFg = z;
-      }
-      const zG = Math.max(zFg, zSg);
-      this.gateIn120[d] += ((1.0 / (1.0 + Math.exp(-1.2 * (zG - 0.55 * zBe - 0.35 * zAl)))) - this.gateIn120[d]) * 0.15;
-      this.clearOut120[d] += (Math.min(1.0, Math.max(0.0, zBe - 0.45) * Math.max(0.0, 0.65 - zG)) - this.clearOut120[d]) * 0.15;
-      this.prosp120[d] += (Math.tanh(0.9 * (zSg - zFg)) - this.prosp120[d]) * this.alphaProsp;
-      gS += this.gateIn120[d]; cS += this.clearOut120[d]; pS += this.prosp120[d];
-    }
-    this.wmGateIn = gS / NUM_PAIRS; this.wmClearOut = cS / NUM_PAIRS; this.prospMode = pS / NUM_PAIRS;
-
-    const bumpTh = this.bandBumps6[1], bumpAl = this.bandBumps6[2];
-    const bumpLoB = Math.max(0.0, Math.log(0.5 * (this.tmpPsd48[19] + this.tmpPsd48[20]) + 1e-7) - (lm6 - this.aperiodicSlope * 0.5 * (this.xF24[19] + this.xF24[20])));
-    const bumpHiB = Math.max(0.0, Math.log((this.tmpPsd48[21] + this.tmpPsd48[22] + this.tmpPsd48[23]) / 3 + 1e-7) - (lm6 - this.aperiodicSlope * this.xF24[22]));
-    const bumpGam = 0.5 * (this.bandBumps6[4] + this.bandBumps6[5]);
-    let nWS = 0, nFS = 0;
-    for (let f = 0; f < 24; f++) { const w = Math.exp(Math.min(10, Math.max(0, Math.log(this.tmpPsd48[f] + 1e-7) - (lm6 - this.aperiodicSlope * this.xF24[f])) * 3.5)); nWS += w; nFS += w * this.freqs24[f]; }
-    this.natFreqHz += ((nFS / (nWS + 1e-6)) - this.natFreqHz) * 0.04;
-
+    // 4. 100% Pure Phase ciPLV Extraction across all 120 Pairs & 6 Bands
     for (let d = 0; d < NUM_PAIRS; d++) {
       const ci = this.pairI[d], cj = this.pairJ[d];
+      let alCoh = 0, beCoh = 0, sgCoh = 0, fgCoh = 0, flkCoh = 0;
       for (let b = 0; b < NUM_BANDS; b++) {
         let sR = 0, sI = 0; const fb = b * BINS_PER_GROUP;
         for (let k = 0; k < BINS_PER_GROUP; k++) {
@@ -543,12 +532,62 @@ export class WMCore {
           this.psiRe[pi] += ((this.pRe[ii] * this.pRe[ij] + this.pIm[ii] * this.pIm[ij]) - this.psiRe[pi]) * ap;
           this.psiIm[pi] += ((this.pIm[ii] * this.pRe[ij] - this.pRe[ii] * this.pIm[ij]) - this.psiIm[pi]) * ap;
           const w = this.tmpSubW[f]; sR += w * this.psiRe[pi]; sI += w * this.psiIm[pi];
+          if (b === 2) {
+            const ciBin = Math.abs(this.psiIm[pi]) / Math.sqrt(1.0 - Math.min(0.99, this.psiRe[pi] * this.psiRe[pi]) + 0.16);
+            if (k < 3) alCoh += ciBin / 3.0; else beCoh += ciBin / 5.0;
+          } else if (b === 4 && k < 3) {
+            flkCoh += Math.hypot(this.psiRe[pi], this.psiIm[pi]) / 3.0;
+          }
         }
         const rc = Math.max(-0.995, Math.min(0.995, sR));
-        this.C_6x120[b * NUM_PAIRS + d] = Math.max(-1.0, Math.min(1.0, sI / Math.sqrt(1.0 - rc * rc + 0.16)));
-        if (b === 5) this.tmpRipPlv120[d] = Math.min(1.0, Math.sqrt(sR * sR + sI * sI + 1e-8));
+        const ciVal = Math.max(-1.0, Math.min(1.0, sI / Math.sqrt(1.0 - rc * rc + 0.16)));
+        this.C_6x120[b * NUM_PAIRS + d] = ciVal;
+        if (b === 3) sgCoh = Math.abs(ciVal);
+        else if (b === 4) fgCoh = Math.abs(ciVal);
+        else if (b === 5) {
+          this.tmpRipPlv120[d] = Math.min(1.0, Math.hypot(sR, sI));
+          this.tmpFlankPlv120[d] = flkCoh;
+        }
       }
+      this.dipPhaseCoh4x120[d] = alCoh;
+      this.dipPhaseCoh4x120[NUM_PAIRS + d] = beCoh;
+      this.dipPhaseCoh4x120[2 * NUM_PAIRS + d] = sgCoh;
+      this.dipPhaseCoh4x120[3 * NUM_PAIRS + d] = fgCoh;
     }
+
+    // 5. Pure Phase Push-Pull Gate-In, Beta Clear-Out & SlowG/FastG Prospective Shift (ZERO amplitude!)
+    let gS = 0, cS = 0, pS = 0, coripS = 0;
+    for (let d = 0; d < NUM_PAIRS; d++) {
+      let m4 = 0.0;
+      for (let k = 0; k < 4; k++) m4 += this.dipPhaseCoh4x120[k * NUM_PAIRS + d];
+      m4 *= 0.25;
+      let zAl = 0, zBe = 0, zSg = 0, zFg = 0;
+      for (let k = 0; k < 4; k++) {
+        const idx = k * NUM_PAIRS + d;
+        const df = (this.dipPhaseCoh4x120[idx] - m4) - this.dipPhaseMean4x120[idx];
+        this.dipPhaseMean4x120[idx] += df * this.alphaBandBase;
+        this.dipPhaseVar4x120[idx] += (df * df - this.dipPhaseVar4x120[idx]) * this.alphaBandBase;
+        const z = Math.max(-3.5, Math.min(3.5, df / Math.sqrt(this.dipPhaseVar4x120[idx] + 0.02)));
+        if (k === 0) zAl = z; else if (k === 1) zBe = z; else if (k === 2) zSg = z; else zFg = z;
+      }
+      const zG = Math.max(zFg, zSg);
+      this.gateIn120[d] += ((1.0 / (1.0 + Math.exp(-1.5 * (zG - 0.55 * zBe - 0.35 * zAl)))) - this.gateIn120[d]) * 0.22;
+      this.clearOut120[d] += (Math.min(1.0, Math.max(0.0, zBe - 0.35) * Math.max(0.0, 0.65 - zG)) - this.clearOut120[d]) * 0.18;
+      this.prosp120[d] += (Math.tanh(1.2 * (zSg - zFg)) - this.prosp120[d]) * this.alphaProsp;
+      gS += this.gateIn120[d]; cS += this.clearOut120[d]; pS += this.prosp120[d];
+
+      // Pure Phase 89.5 Hz Co-Ripple Detection (Ripple PLV vs Flank PLV, zero amplitude!)
+      const ripDiff = (this.tmpRipPlv120[d] - 0.85 * this.tmpFlankPlv120[d]) - this.ripCohMean120[d];
+      this.ripCohMean120[d] += ripDiff * this.alphaBurst;
+      this.ripCohVar120[d] += (ripDiff * ripDiff - this.ripCohVar120[d]) * this.alphaBurst;
+      const zRip = Math.max(0.0, Math.min(4.0, ripDiff / Math.sqrt(this.ripCohVar120[d] + 0.01)));
+      const cr = 1.0 / (1.0 + Math.exp(-2.4 * (zRip - 1.15)));
+      this.burstZ[d] += (cr * 2.5 - this.burstZ[d]) * this.alphaCorip;
+      coripS += cr;
+    }
+    this.wmGateIn = gS / NUM_PAIRS; this.wmClearOut = cS / NUM_PAIRS; this.prospMode = pS / NUM_PAIRS;
+    this.coripFrac = coripS / NUM_PAIRS;
+
     for (let f = 0; f < NUM_FREQS; f++) {
       const fo = f * NUM_CH; let pr = 0, pi = 0;
       for (let i = 0; i < 4; i++) { const rc = REF_RING_IDX[i]; pr += this.pRe[fo + rc]; pi += this.pIm[fo + rc]; }
@@ -573,56 +612,59 @@ export class WMCore {
     this.waveFastGX += (wgx - this.waveFastGX) * 0.15; this.waveFastGY += (wgy - this.waveFastGY) * 0.15;
     this.waveRelCosBG += (Math.max(-1.0, Math.min(1.0, (wbx * iWb) * (wgx * iWg) + (wby * iWb) * (wgy * iWg))) - this.waveRelCosBG) * 0.08;
 
-    let bN2 = 1e-6, fN2 = 1e-6;
-    for (let d = 0; d < NUM_PAIRS; d++) { bN2 += this.C_6x120[2 * NUM_PAIRS + d] ** 2; fN2 += this.C_6x120[4 * NUM_PAIRS + d] ** 2; }
-    const iB = 1.0 / Math.sqrt(bN2), iF = 1.0 / Math.sqrt(fN2), sqP = Math.sqrt(NUM_PAIRS);
+    // 6. STATIONARY CAUSAL 32-SLOT WORKING MEMORY UPDATE (Zero 1-Second Carrier Rotation!)
+    // Matches neuro_spectral_frontend.py & AmodalMontyColumnGPU:
+    // Every slot s = g*8 + l is a stationary causal horizon (s=31 is NOW, s=0 is -550ms anchor),
+    // so holding a steady thought produces a rock-steady 23,040-D tensor, and changing a thought
+    // propagates immediately across all 23,040 dimensions!
+    let bN2 = 1e-6;
+    for (let d = 0; d < NUM_PAIRS; d++) bN2 += this.C_6x120[2 * NUM_PAIRS + d] ** 2;
+    const iB = 1.0 / Math.sqrt(bN2);
     const tauScale = Math.max(0.40, Math.min(2.20, 45.0 / Math.max(15.0, Math.min(120.0, this.intTauMs))));
 
     for (let g = 0; g < G_SLOTS; g++) {
-      const wg = this.wDelta[g];
       for (let l = 0; l < L_SLOTS; l++) {
-        const wgl = wg * this.wTheta[l], wBase = (g * L_SLOTS + l) * NUM_PAIRS;
+        const sIdx = g * L_SLOTS + l;
+        const alphaS = this.causalCascades[sIdx];
+        const wBase = sIdx * NUM_PAIRS;
         for (let d = 0; d < NUM_PAIRS; d++) {
-          this.M_word[wBase + d] *= (1.0 - Math.min(0.06, this.etaClear * 0.45 * this.clearOut120[d] * tauScale));
-          if (wgl < 1e-4) continue;
-          const pb = this.C_6x120[2 * NUM_PAIRS + d] * iB; this.pBeta[d] = pb;
-          const errD = Math.min(1.6, Math.max(0.25, Math.abs(this.C_6x120[4 * NUM_PAIRS + d] * iF - pb) * sqP));
-          const wGate = 0.20 + 0.80 / (1.0 + Math.exp(-4.0 * (this.gateIn120[d] - 0.45)));
-          const w2d = wgl * this.etaWrite * errD * wGate;
-          for (let b = 0; b < NUM_BANDS; b++) { const mi = ((b * G_SLOTS + g) * L_SLOTS + l) * NUM_PAIRS + d; this.M_bar[mi] += w2d * (this.C_6x120[b * NUM_PAIRS + d] - this.M_bar[mi]); }
+          const wGate = 0.25 + 0.75 * this.gateIn120[d];
+          const effAlpha = alphaS * wGate;
+          const clearMul = 1.0 - Math.min(0.05, this.etaClear * 0.35 * this.clearOut120[d] * tauScale);
+          for (let b = 0; b < NUM_BANDS; b++) {
+            const mi = (b * NUM_SLOTS + sIdx) * NUM_PAIRS + d;
+            const cNow = this.C_6x120[b * NUM_PAIRS + d];
+            this.M_bar[mi] = this.M_bar[mi] * clearMul + effAlpha * (cNow - this.M_bar[mi]);
+          }
+          // Canonical 5-Rhythm Nested Drive (exact formula from neuro_monty_columns.py!)
+          const cDl = this.M_bar[(0 * NUM_SLOTS + sIdx) * NUM_PAIRS + d];
+          const cTh = this.M_bar[(1 * NUM_SLOTS + sIdx) * NUM_PAIRS + d];
+          const cBe = this.M_bar[(2 * NUM_SLOTS + sIdx) * NUM_PAIRS + d];
+          const cSg = this.M_bar[(3 * NUM_SLOTS + sIdx) * NUM_PAIRS + d];
+          const cFg = this.M_bar[(4 * NUM_SLOTS + sIdx) * NUM_PAIRS + d];
+          const cRp = this.M_bar[(5 * NUM_SLOTS + sIdx) * NUM_PAIRS + d];
           const pn = 0.5 * (1.0 + this.prosp120[d]);
-          const vg = (1.0 - pn) * this.C_6x120[4 * NUM_PAIRS + d] + pn * this.C_6x120[3 * NUM_PAIRS + d];
-          const vWm = 0.28 * this.C_6x120[1 * NUM_PAIRS + d] + 0.24 * this.C_6x120[2 * NUM_PAIRS + d] + 0.48 * vg;
-          this.M_word[wBase + d] += w2d * (vWm - this.M_word[wBase + d]);
+          const cGam = (1.0 - pn) * cFg + pn * cSg;
+          const nestedDrive = 0.20 * cDl + 0.20 * cTh + 0.15 * cBe + 0.25 * cGam + 0.20 * cRp;
+          this.M_word[wBase + d] = this.M_word[wBase + d] * clearMul + effAlpha * (nestedDrive - this.M_word[wBase + d]);
         }
       }
     }
 
     let sN2 = 1e-6;
     for (let d = 0; d < NUM_PAIRS; d++) {
-      let zp = 0, zf = 0;
-      for (let g = 0; g < G_SLOTS; g++) { const wg = this.wDelta[g]; zp += wg * 0.5 * (this.M_word[(g * L_SLOTS) * NUM_PAIRS + d] + this.M_word[(g * L_SLOTS + 1) * NUM_PAIRS + d]); zf += wg * 0.5 * (this.M_word[(g * L_SLOTS + 6) * NUM_PAIRS + d] + this.M_word[(g * L_SLOTS + 7) * NUM_PAIRS + d]); }
-      const sn = this.sState[d] + 0.22 * (zf - zp) + 0.08 * (this.pBeta[d] - this.sState[d]);
+      this.pBeta[d] = this.C_6x120[2 * NUM_PAIRS + d] * iB;
+      const zp = this.M_word[0 * NUM_PAIRS + d];      // Slot 0 (-550ms Downbeat Anchor)
+      const zf = this.M_word[31 * NUM_PAIRS + d];     // Slot 31 (NOW)
+      const sn = this.sState[d] + 0.25 * (zf - zp) + 0.08 * (this.pBeta[d] - this.sState[d]);
       this.sState[d] = sn; sN2 += sn * sn;
     }
     const iS = 1.0 / Math.sqrt(sN2); for (let d = 0; d < NUM_PAIRS; d++) this.sState[d] *= iS;
 
-    let coripS = 0;
-    for (let c = 0; c < NUM_CH; c++) {
-      let eR = 0, eFl = 0;
-      for (let f = 41; f <= 46; f++) eR += this.tmpPsd48x16[f * NUM_CH + c] * this.enbwGain48[f];
-      for (let f = 32; f <= 34; f++) eFl += this.tmpPsd48x16[f * NUM_CH + c] * this.enbwGain48[f];
-      const lR = Math.log(eR / 6 + 1e-7), lF = Math.log(Math.max(eFl / 3, this.tmpPsd48x16[47 * NUM_CH + c] * this.enbwGain48[47]) + 1e-7);
-      const dR = lR - this.ripLogMean16[c]; this.ripLogMean16[c] += dR * this.alphaBurst; this.ripLogVar16[c] += (dR * dR - this.ripLogVar16[c]) * this.alphaBurst;
-      const zR = Math.max(-3.5, Math.min(5.0, dR / Math.sqrt(this.ripLogVar16[c] + 0.05)));
-      const dF = lF - this.flankLogMean16[c]; this.flankLogMean16[c] += dF * this.alphaBurst; this.flankLogVar16[c] += (dF * dF - this.flankLogVar16[c]) * this.alphaBurst;
-      const zF = Math.max(-3.5, Math.min(5.0, dF / Math.sqrt(this.flankLogVar16[c] + 0.05)));
-      this.coripCh16[c] += ((1.0 / (1.0 + Math.exp(-2.2 * (Math.max(0.0, zR - 0.85 * Math.max(0.0, zF)) - 1.6)))) - this.coripCh16[c]) * this.alphaCorip;
-      coripS += this.coripCh16[c];
-    }
-    this.coripFrac = coripS / NUM_CH;
-    const cb = 1.0 + 2.0 * this.coripFrac;
-    for (let d = 0; d < NUM_PAIRS; d++) this.burstZ[d] = Math.min(3.0, Math.max(0.0, 3.0 * this.coripCh16[this.pairI[d]] * this.coripCh16[this.pairJ[d]] * this.tmpRipPlv120[d] * cb));
+    // 7. Passive Diagnostics (TRF, Region, RDM)
+    let nWS = 0, nFS = 0;
+    for (let f = 0; f < 24; f++) { const w = Math.exp(this.tmpPlv48[f] * 4.0); nWS += w; nFS += w * this.freqs24[f]; }
+    this.natFreqHz += ((nFS / (nWS + 1e-6)) - this.natFreqHz) * 0.04;
 
     this.trfPtr = (this.trfPtr + 255) & 255;
     const tBase = this.trfPtr * NUM_CH;
@@ -664,17 +706,15 @@ export class WMCore {
     this.probListening += ((1.0 / (1.0 + Math.exp(-1.25 * (this.audTrackZ - 1.35)))) * hA - this.probListening) * 0.06;
     this.probWatching += ((1.0 / (1.0 + Math.exp(-1.25 * (this.visTrackZ - 1.35)))) * hV - this.probWatching) * 0.06;
 
+    const bumpTh = this.bandBumps6[1], bumpAl = this.bandBumps6[2], bumpHiB = this.bandBumps6[3], bumpGam = 0.5 * (this.bandBumps6[4] + this.bandBumps6[5]);
     const fI = (this.intTauMs - 45) / 30, fS = this.aperiodicSlope - 1, nf = this.natFreqHz;
-    const aE = this.probListening * Math.min(2, Math.max(0, this.audTrackZ / 3)), vE = this.probWatching * Math.min(2, Math.max(0, this.visTrackZ / 3));
-    const v1 = vE * Math.exp(-0.5 * ((this.visLagMs - 85) / 30) ** 2), v2 = vE * Math.exp(-0.5 * ((this.visLagMs - 140) / 35) ** 2), v3 = vE * Math.exp(-0.5 * ((this.visLagMs - 190) / 40) ** 2);
-    const a1 = aE * Math.exp(-0.5 * ((this.audLagMs - 115) / 35) ** 2), a2 = aE * Math.exp(-0.5 * ((this.audLagMs - 180) / 40) ** 2);
     const sc = [
-      2.1 * bumpAl - 1.4 * fI - 2.4 * this.eogIndex - 0.7 * bumpHiB - 0.6 * fS + 0.4 * bumpGam - 0.45 * Math.abs(nf - 10) / 4 + 2.8 * v1 - 0.6 * a1,
-      1.4 * bumpAl + 1.3 * bumpLoB - 0.4 * Math.abs(fI) - 1.9 * this.eogIndex - 0.40 * Math.abs(nf - 12.5) / 5 + 2.2 * v2 + 0.6 * a1,
-      1.6 * bumpLoB + 1.6 * bumpHiB - 1.5 * this.eogIndex - 0.4 * Math.abs(fI) - 0.40 * Math.abs(nf - 18) / 6 + 1.4 * a1,
-      1.7 * bumpTh + 0.5 * fI - 0.5 * Math.abs(this.eogIndex - 0.22) - 0.7 * bumpAl - 0.35 * Math.abs(nf - 6.5) / 4 + 2.4 * a1 + 0.6 * v3,
-      1.9 * bumpHiB + 0.9 * fI + 0.6 * fS + 0.5 * this.eogIndex - 1.0 * bumpAl - 0.40 * Math.abs(nf - 22) / 6 + 1.5 * a2 + 1.2 * v3,
-      2.6 * this.eogIndex + 1.5 * fI + 1.1 * bumpTh + 0.8 * fS - 1.3 * bumpAl - 0.8 * bumpHiB + 1.2 * a2 + 1.2 * v3
+      2.1 * bumpAl - 1.4 * fI - 2.4 * this.eogIndex - 0.7 * bumpHiB + 0.4 * bumpGam,
+      1.4 * bumpAl + 1.1 * bumpHiB - 1.9 * this.eogIndex,
+      1.8 * bumpHiB - 1.5 * this.eogIndex - 0.40 * Math.abs(nf - 18) / 6,
+      1.7 * bumpTh + 0.5 * fI - 0.7 * bumpAl + 1.8 * this.probListening,
+      1.9 * bumpHiB + 0.9 * fI + 0.6 * fS - 1.0 * bumpAl,
+      2.6 * this.eogIndex + 1.5 * fI + 1.1 * bumpTh - 1.3 * bumpAl
     ];
     let scS = 0, bP = -1, bI = 3;
     for (let r = 0; r < 6; r++) { sc[r] = Math.exp(Math.max(-10, Math.min(10, sc[r]))); scS += sc[r]; }

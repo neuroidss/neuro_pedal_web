@@ -3,107 +3,74 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>NeuroPedal 23,040-D — Pure Phase ciPLV + Feigenbaum 4.669 Fractal WM Synth</title>
+<title>NeuroPedal — Pure-Phase Heterarchical WM & Auditory Glyph Synth</title>
 <style>
   :root {
-    --bg: #05060a;
-    --panel: rgba(14, 18, 28, 0.88);
-    --border: rgba(80, 220, 180, 0.25);
-    --accent: #2ee6a6;
-    --accent2: #f5b041;
-    --text: #e6edf3;
-    --muted: #8b949e;
+    --bg: #05060a; --panel: rgba(14, 18, 28, 0.88); --border: rgba(80, 220, 180, 0.25);
+    --accent: #2ee6a6; --accent2: #f5b041; --danger: #f87171; --text: #e6edf3; --muted: #8b949e;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
-    margin: 0; padding: 0; width: 100%; height: 100%;
-    background: var(--bg); color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
-    overflow: hidden; user-select: none;
+    margin: 0; padding: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; overflow: hidden; user-select: none;
   }
   #glCanvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; z-index: 1; }
-  #debugCanvas {
-    position: fixed; inset: 0; width: 100vw; height: 100vh; display: none; z-index: 8;
-    pointer-events: none; background: rgba(5, 7, 13, 0.90);
-  }
+  #debugCanvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: none; z-index: 8; pointer-events: none; background: rgba(5, 7, 13, 0.90); }
   .hud-top {
     position: fixed; top: 10px; left: 10px; right: 10px; z-index: 10;
-    display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: flex-start;
-    pointer-events: none; padding-right: 175px;
+    display: flex; flex-wrap: wrap; gap: 6px; pointer-events: none; padding-right: 175px;
   }
   .pill {
     background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
     padding: 5px 9px; font-size: 10.5px; backdrop-filter: blur(8px); pointer-events: auto;
-    display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   }
-  .pill b { color: var(--accent); }
-  .pill .gold { color: var(--accent2); }
+  .pill b { color: var(--accent); } .pill .gold { color: var(--accent2); } .pill .red { color: var(--danger); }
   .hud-bottom {
     position: fixed; bottom: 10px; left: 10px; right: 10px; z-index: 10;
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-    padding: 10px; backdrop-filter: blur(10px);
-    display: flex; flex-direction: column; gap: 5px;
+    padding: 10px; backdrop-filter: blur(10px); display: flex; flex-direction: column; gap: 5px;
     transition: transform 0.25s ease, opacity 0.25s ease;
   }
   .hud-bottom.hidden { transform: translateY(120%); opacity: 0; pointer-events: none; }
   .btn-row { display: grid; grid-template-columns: 1.3fr 1fr 0.7fr; gap: 6px; }
-  .preset-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .preset-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
   button, select {
     background: #111827; color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 7px 6px; font-size: 11px; font-weight: 600;
-    font-family: inherit; cursor: pointer; outline: none;
+    border-radius: 8px; padding: 7px 6px; font-size: 11px; font-weight: 600; font-family: inherit; cursor: pointer; outline: none;
   }
   button.sm { padding: 5px 4px; font-size: 10.5px; }
   button.primary { background: linear-gradient(135deg, #0d9488, #0284c7); border-color: #38bdf8; color: #fff; }
   button.active { background: var(--accent); color: #041014; border-color: var(--accent); }
-  select:disabled, button:disabled { opacity: 0.45; cursor: not-allowed; }
+  select:disabled { opacity: 0.45; cursor: not-allowed; }
   .ctrl-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; }
-  .slider-row {
-    display: grid; grid-template-columns: 132px 1fr 42px; align-items: center; gap: 8px;
-    font-size: 10.5px; color: var(--muted);
-  }
-  .slider-row.mastery { color: var(--accent); font-weight: 700; }
-  .slider-row.fractal { color: var(--accent2); font-weight: 700; }
+  .slider-row { display: grid; grid-template-columns: 145px 1fr 48px; align-items: center; gap: 8px; font-size: 10.5px; color: var(--muted); }
+  .slider-row.accent { color: var(--accent); font-weight: 700; }
+  .slider-row.gold { color: var(--accent2); font-weight: 700; }
   input[type=range] { width: 100%; accent-color: var(--accent); margin: 0; }
-  #btnToggleHud {
-    position: fixed; top: 10px; right: 10px; z-index: 20;
-    padding: 5px 10px; font-size: 11px; background: var(--panel);
-  }
-  #btnDebug {
-    position: fixed; top: 10px; right: 118px; z-index: 20;
-    padding: 5px 9px; font-size: 11px; background: var(--panel);
-  }
+  #btnToggleHud { position: fixed; top: 10px; right: 10px; z-index: 20; padding: 5px 10px; font-size: 11px; background: var(--panel); }
+  #btnDebug { position: fixed; top: 10px; right: 118px; z-index: 20; padding: 5px 9px; font-size: 11px; background: var(--panel); }
   #logLine { font-size: 10px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 </style>
 </head>
 <body>
-
 <canvas id="glCanvas"></canvas>
 <canvas id="debugCanvas"></canvas>
 
 <div class="hud-top">
   <div class="pill">
-    <span>EEG Δ <b id="vEegDl">2.15</b>Hz (R=<b id="vRdl">0.00</b>)</span>
-    <span>EEG θ <b id="vEegTh">5.80</b>Hz (R=<b id="vRth">0.00</b>)</span>
-    <span>θ/Δ <span class="gold" id="vThDl">2.00</span>x</span>
-    <span>Synth <span class="gold" id="vBpm">138.0</span> BPM</span>
-    <span>RMS <b id="vRms">0.0</b>µV (50Hz:<b id="vHum">0%</b>)</span>
+    <span>R_WM <b id="vRwm">0.00</b></span>
+    <span>Complexity C <span class="gold" id="vComp">1.50</span></span>
+    <span>Distortion ε <span class="red" id="vEps">0.00</span></span>
+    <span>CKA <b id="vCka">0.00</b></span>
+    <span>PhaseQ <b id="vPq">0%</b></span>
   </div>
   <div class="pill">
-    <span>1/f <b id="vEi">1.20</b></span>
-    <span>WM_SNR <span class="gold" id="vSnr">0.00</span></span>
-    <span>In <b id="vGIn">0.50</b></span>
-    <span>LGA <b id="vLga">90°</b></span>
-    <span>FitR <span class="gold" id="vFitR">0.00</span></span>
-    <span>HRS <b id="vHrs">+0.00</b></span>
-    <span>Deff <span class="gold" id="vDeff">8.0</span></span>
-  </div>
-  <div class="pill">
-    <span>REG <span class="gold" id="vReg">FCz(17%)</span></span>
-    <span>INT <b id="vInt">48ms</b></span>
-    <span>AUD <b id="vAud">no 0%</b></span>
-    <span>VIS <b id="vVis">no 0%</b></span>
-    <span>Drops <b id="vDrops" style="color:#f87171">0</b></span>
+    <span>F1/F2 <span class="gold" id="vFormant">450/1500</span>Hz</span>
+    <span>Note <b id="vNote">220</b>Hz</span>
+    <span>105-180Hz <b id="vHg">OFF</b></span>
+    <span>RMS <b id="vRms">0.0</b>µV</span>
+    <span>Drops <span class="red" id="vDrops">0</span></span>
   </div>
 </div>
 
@@ -111,16 +78,17 @@
 <button id="btnToggleHud">HUD</button>
 
 <div class="hud-bottom" id="hudPanel">
-  <div id="logLine">23,040-D Pure-Phase ciPLV + Feigenbaum 4.669 Fractal WM Synth Ready.</div>
+  <div id="logLine">Pure-Phase 64-Slot Heterarchy + Blind WM Solver + Auditory Glyphs Ready.</div>
   <div class="btn-row">
     <button id="btnBle" class="primary">1. CONNECT BLE + AUDIO</button>
     <button id="btnSim">DEMO SIM (PLAY)</button>
     <button id="btnPalette">PALETTE 1</button>
   </div>
   <div class="preset-row">
-    <button id="btnPresetSim" class="sm active">🎧 0% Sim WM</button>
-    <button id="btnPresetCo" class="sm">⚡ 50% Co-Pilot</button>
-    <button id="btnPresetBrain" class="sm">🧠 100% Pure Brain</button>
+    <button id="btnAutoC" class="sm active">🌀 Auto-C: ON</button>
+    <button id="btnSignCiplv" class="sm">⚡ Sign-ciPLV: OFF</button>
+    <button id="btnPresetSim" class="sm active">🤖 Blind Sim</button>
+    <button id="btnPresetBrain" class="sm">🧠 100% Brain</button>
   </div>
   <div class="ctrl-grid">
     <select id="selMode">
@@ -128,59 +96,47 @@
       <option value="generator">Generator</option>
       <option value="accompaniment">Mic Duet</option>
     </select>
-    <select id="selStyle">
-      <option value="forest" selected>Forest 138</option>
-      <option value="psytrance">Full-On</option>
-      <option value="goa">Goa 303</option>
-    </select>
     <select id="selPGA">
-      <option value="0">PGA 1x</option>
-      <option value="1">PGA 2x</option>
-      <option value="2">PGA 4x</option>
-      <option value="3">PGA 8x</option>
-      <option value="4">PGA 16x</option>
-      <option value="5" selected>PGA 32x</option>
-      <option value="6">PGA 64x</option>
-      <option value="7">PGA 128x</option>
+      <option value="0">PGA 1x</option><option value="1">PGA 2x</option><option value="2">PGA 4x</option>
+      <option value="3">PGA 8x</option><option value="4">PGA 16x</option><option value="5" selected>PGA 32x</option>
+      <option value="6">PGA 64x</option><option value="7">PGA 128x</option>
     </select>
     <select id="selSPS">
       <option value="7" selected>250 SPS</option>
-      <option value="6">500 SPS</option>
+      <option value="6">500 SPS (180Hz)</option>
     </select>
     <select id="selMUX">
-      <option value="0" selected>MUX:Norm</option>
-      <option value="1">MUX:Noise</option>
-      <option value="2">MUX:DC</option>
+      <option value="0" selected>MUX:Norm</option><option value="1">MUX:Noise</option><option value="2">MUX:DC</option>
     </select>
     <select id="selDCBlock">
-      <option value="15" selected>DCBlk:On</option>
-      <option value="0">DCBlk:Off</option>
+      <option value="15" selected>DCBlk:On</option><option value="0">DCBlk:Off</option>
     </select>
+    <button id="btnDark" class="sm">OLED</button>
   </div>
-  <div class="slider-row fractal">
-    <span>🌀 Fractal 4.669 Φ:</span>
-    <input id="rngComplexity" type="range" min="0" max="1" step="0.02" value="0.35">
-    <span id="lblComplexity">35%</span>
+  <div class="slider-row accent">
+    <span>🧬 Blind Sim WM Cap:</span>
+    <input id="rngSimCap" type="range" min="0.05" max="1" step="0.01" value="0.65">
+    <span id="lblSimCap">65%</span>
   </div>
-  <div class="slider-row mastery">
-    <span>🧠 Sim WM ↔ Brain:</span>
-    <input id="rngMastery" type="range" min="0" max="1" step="0.02" value="0.00">
-    <span id="lblMastery">0%</span>
+  <div class="slider-row gold">
+    <span>🌀 Complexity Floor C:</span>
+    <input id="rngCFloor" type="range" min="0.5" max="8.0" step="0.1" value="1.5">
+    <span id="lblCFloor">1.5</span>
   </div>
   <div class="slider-row">
-    <span>AI Prior ↔ Brain:</span>
+    <span>🧠 Sim ↔ Brain (Mix):</span>
     <input id="rngEegMix" type="range" min="0" max="1" step="0.02" value="0.00">
     <span id="lblEegMix">0%</span>
   </div>
   <div class="slider-row">
-    <span>Stoch ↔ Brain(0):</span>
-    <input id="rngStoch" type="range" min="0" max="1" step="0.02" value="0.50">
-    <span id="lblStoch">0.50</span>
+    <span>🎲 Stoch ↔ WM(0):</span>
+    <input id="rngStoch" type="range" min="0" max="1" step="0.02" value="0.25">
+    <span id="lblStoch">0.25</span>
   </div>
   <div class="slider-row">
-    <span>Wet / Lead Mix:</span>
-    <input id="rngWet" type="range" min="0" max="1" step="0.02" value="0.78">
-    <span id="lblWet">0.78</span>
+    <span>🎛️ Wet / Glyph Mix:</span>
+    <input id="rngWet" type="range" min="0" max="1" step="0.02" value="0.80">
+    <span id="lblWet">0.80</span>
   </div>
 </div>
 

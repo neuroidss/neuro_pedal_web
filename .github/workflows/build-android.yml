@@ -33,7 +33,7 @@ jobs:
       - name: Prepare www and Capacitor project
         run: |
           mkdir -p www
-          cp index.html app.js visualizer.js worklet.js www/
+          cp index.html app.js visualizer.js worklet.js wm_core.js wm_emulator.js noise_basis.js www/
           npm init -y
           npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
           npm install @capawesome-team/capacitor-android-foreground-service@6 @capacitor-community/bluetooth-le@6

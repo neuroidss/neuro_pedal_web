@@ -137,8 +137,10 @@ export class WMCore {
     this.tmpPlv56 = new Float32Array(NUM_FREQS);
     this.tmpSubW = new Float32Array(NUM_FREQS);
 
-    // ONE CONTINUOUS 64-SLOT PURE-PHASE FIFO RIVER (zero 4-block walls!)
+    // Laminar Predictive WM State -> Continuous 64-Slot Pure-Phase FIFO River
     this.C_7x120 = new Float32Array(NUM_BANDS * NUM_PAIRS);
+    this.C_base7x120 = new Float32Array(NUM_BANDS * NUM_PAIRS);
+    this.predDown120 = new Float32Array(NUM_PAIRS);
     this.M_word = new Float32Array(NUM_SLOTS * NUM_PAIRS);
     this.fifoAcc = 0.0;
     this.uMean120 = new Float32Array(NUM_PAIRS);
@@ -390,33 +392,63 @@ export class WMCore {
     }
     this.hgThetaCoh = this.highGammaActive ? (hgThCohSum / NUM_PAIRS) : 0.0;
 
-    // ONE UNIFIED PURE-PHASE EMBEDDING -> CONTINUOUS 64-SLOT FIFO RIVER (32 slots/sec = 2.0s!)
-    const C = this.C_7x120;
+    // LAMINAR PREDICTIVE ROUTING (Hawkins TBT 2.0 + Miller 2018 + Bieri & Colgin 2014):
+    const C = this.C_7x120, CB = this.C_base7x120;
+    let betaSq = 0.0, gamSq = 0.0;
+    for (let d = 0; d < NUM_PAIRS; d++) {
+      for (let b = 0; b < NUM_BANDS; b++) {
+        const idx = b * NUM_PAIRS + d;
+        CB[idx] += (C[idx] - CB[idx]) * 0.0005;
+      }
+      const d2 = C[2 * NUM_PAIRS + d] - 0.85 * CB[2 * NUM_PAIRS + d];
+      const d4 = C[4 * NUM_PAIRS + d] - 0.85 * CB[4 * NUM_PAIRS + d];
+      const d5 = C[5 * NUM_PAIRS + d] - 0.85 * CB[5 * NUM_PAIRS + d];
+      const d6 = C[6 * NUM_PAIRS + d] - 0.85 * CB[6 * NUM_PAIRS + d];
+      const uf = 0.48 * d4 + 0.34 * d5 + 0.38 * d6;
+      betaSq += d2 * d2;
+      gamSq += uf * uf;
+    }
+    const cohBeta = Math.sqrt(betaSq / NUM_PAIRS + 1e-8);
+    const cohGam = Math.sqrt(gamSq / NUM_PAIRS + 1e-8);
+    const bgGate = Math.max(0.18, Math.min(1.0, cohGam / (cohGam + 0.85 * cohBeta + 1e-6)));
+
     let n2 = 1e-8;
     for (let d = 0; d < NUM_PAIRS; d++) {
-      const c0 = C[d], c1 = C[NUM_PAIRS + d], c2 = C[2 * NUM_PAIRS + d];
-      const c3 = C[3 * NUM_PAIRS + d], c4 = C[4 * NUM_PAIRS + d], c5 = C[5 * NUM_PAIRS + d], c6 = C[6 * NUM_PAIRS + d];
-      const raw = 0.20 * c0 + 0.22 * c1 + 0.18 * c2 + 0.16 * c3 + 0.14 * c4 + 0.10 * (this.highGammaActive ? c6 : c5);
-      this.uMean120[d] += (raw - this.uMean120[d]) * 0.004;
-      const dyn = raw - 0.80 * this.uMean120[d];
+      const d0 = C[d] - 0.85 * CB[d];
+      const d1 = C[NUM_PAIRS + d] - 0.85 * CB[NUM_PAIRS + d];
+      const d2 = C[2 * NUM_PAIRS + d] - 0.85 * CB[2 * NUM_PAIRS + d];
+      const d3 = C[3 * NUM_PAIRS + d] - 0.85 * CB[3 * NUM_PAIRS + d];
+      const d4 = C[4 * NUM_PAIRS + d] - 0.85 * CB[4 * NUM_PAIRS + d];
+      const d5 = C[5 * NUM_PAIRS + d] - 0.85 * CB[5 * NUM_PAIRS + d];
+      const d6 = C[6 * NUM_PAIRS + d] - 0.85 * CB[6 * NUM_PAIRS + d];
+
+      const pDownRaw = 0.24 * d0 + 0.28 * d1 + 0.22 * d2 + 0.26 * d3;
+      this.predDown120[d] += (pDownRaw - this.predDown120[d]) * 0.14;
+      const uFast = 0.48 * d4 + 0.34 * d5 + 0.38 * d6;
+      const aUp = uFast - 0.55 * this.predDown120[d];
+
+      const uComb = this.predDown120[d] + (0.45 + 0.85 * bgGate) * aUp;
+      this.uMean120[d] += (uComb - this.uMean120[d]) * 0.001;
+      const dyn = uComb - 0.70 * this.uMean120[d];
       this.uTmp120[d] = dyn;
       n2 += dyn * dyn;
-      this.fastBurst120[d] = 0.45 * c4 + 0.25 * c5 + (this.highGammaActive ? 0.45 * c6 : 0.0);
+      this.fastBurst120[d] = aUp * (0.60 + 0.65 * bgGate);
     }
-    const invN = 1.0 / Math.sqrt(n2);
+    const uNorm = Math.sqrt(n2);
+    const scaleNorm = Math.tanh(uNorm * 2.4) / uNorm;
 
     this.fifoAcc += 32.0 / this.eegFs;
     const doShift = this.fifoAcc >= 1.0;
     if (doShift) {
       this.fifoAcc -= 1.0;
-      this.M_word.copyWithin(0, NUM_PAIRS); // Crisp diffusion-free 1-slot FIFO shift!
+      this.M_word.copyWithin(0, NUM_PAIRS);
     }
     const headOff = (NUM_SLOTS - 1) * NUM_PAIRS;
-    const alphaHead = doShift ? 1.0 : 0.35;
+    const alphaHead = doShift ? 1.0 : 0.65;
 
     let velCohSum = 0.0, velPowSum = 1e-6, sN2 = 1e-6, wbx = 0, wby = 0, wgx = 0, wgy = 0;
     for (let d = 0; d < NUM_PAIRS; d++) {
-      const u = this.uTmp120[d] * invN;
+      const u = this.uTmp120[d] * scaleNorm;
       this.M_word[headOff + d] += (u - this.M_word[headOff + d]) * alphaHead;
 
       const dv = u - this.prevU120[d];
@@ -426,7 +458,7 @@ export class WMCore {
       velCohSum += this.velEma120[d] * this.velEma120[d];
       velPowSum += this.velPow120[d];
 
-      const sn = this.sState[d] + 0.25 * (this.M_word[headOff + d] - this.M_word[d]) + 0.08 * (u - this.sState[d]);
+      const sn = this.sState[d] + 0.25 * (this.M_word[headOff + d] - this.M_word[d]) + 0.12 * (u - this.sState[d]);
       this.sState[d] = sn; sN2 += sn * sn;
       wbx += C[2 * NUM_PAIRS + d] * this.ux136[d]; wby += C[2 * NUM_PAIRS + d] * this.uy136[d];
       wgx += C[4 * NUM_PAIRS + d] * this.ux136[d]; wgy += C[4 * NUM_PAIRS + d] * this.uy136[d];

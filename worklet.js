@@ -1,8 +1,6 @@
-import { WMCore, NUM_CH, NUM_PAIRS, G_SLOTS, NUM_SLOTS, TWO_PI } from './wm_core.js';
+import { WMCore, NUM_CH, NUM_PAIRS, NUM_SLOTS, TWO_PI } from './wm_core.js';
 import { PsytranceHeterarchyWorld, BlindHeterarchySolver } from './wm_emulator.js';
 import { SpectralStochasticBasisWeb, NOISE_RING_LEN, NUM_NOISE_BANDS } from './noise_basis.js';
-
-const DELAY_BUF_LEN = 65536;
 
 function polyBlep(t, dt) {
   if (t < dt) { const x = t / dt; return x + x - x * x - 1.0; }
@@ -19,13 +17,15 @@ function sblendSlots(aArr, bArr, mix, outArr, numSlots, dim, smooth) {
       const va = aArr[off + d], vb = bArr[off + d];
       nA += va * va; nB += vb * vb;
     }
-    const rA = Math.sqrt(nA), iA = 1.0 / rA, iB = 1.0 / Math.sqrt(nB);
+    const rA = Math.sqrt(nA), rB = Math.sqrt(nB);
+    const iA = 1.0 / rA, iB = 1.0 / rB;
+    const rBlend = invA * rA + mix * rB;
     let nL = 1e-8;
     for (let d = 0; d < dim; d++) {
       const m = invA * (aArr[off + d] * iA) + mix * (bArr[off + d] * iB);
       nL += m * m;
     }
-    const sc = rA / Math.sqrt(nL);
+    const sc = rBlend / Math.sqrt(nL);
     for (let d = 0; d < dim; d++) {
       const targ = (invA * (aArr[off + d] * iA) + mix * (bArr[off + d] * iB)) * sc;
       outArr[off + d] += (targ - outArr[off + d]) * smooth;
@@ -63,31 +63,45 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this.core = new WMCore(250.0, 50.0);
     this.world = new PsytranceHeterarchyWorld(this.core.U_120x120, 138.0);
     this.solver = new BlindHeterarchySolver(this.core.U_120x120, 128.0 / this.fs);
+    this.Q_120x120 = this.solver.Q;
     this.stochBasis = new SpectralStochasticBasisWeb(this.core.U_120x120, this.fs);
 
     this.eegRing = new Float32Array(128 * NUM_CH);
     this.eegWrite = 0; this.eegRead = 0;
     this.tmpSample16 = new Float32Array(NUM_CH);
 
-    // Continuous 64-slot Pure-Phase River + 4 Orthogonal Haar Horizons (Zero GC!)
     this.M_agent = new Float32Array(NUM_SLOTS * NUM_PAIRS);
-    this.horizons4x120 = new Float32Array(G_SLOTS * NUM_PAIRS);
+    this.mBase120 = new Float32Array(NUM_PAIRS);
+    this.mStep120 = new Float32Array(NUM_PAIRS);
+    this.sSent120 = new Float32Array(NUM_PAIRS);
+    this.sWord120 = new Float32Array(NUM_PAIRS);
+    this.sStrk120 = new Float32Array(NUM_PAIRS);
+    this.H_macro120 = new Float32Array(NUM_PAIRS);
+    this.H_word120 = new Float32Array(NUM_PAIRS);
+    this.H_live120 = new Float32Array(NUM_PAIRS);
+    this.H_burst120 = new Float32Array(NUM_PAIRS);
+    this.H_step120 = new Float32Array(NUM_PAIRS);
     this.fastBurst120 = new Float32Array(NUM_PAIRS);
     this.wmHf120 = new Float32Array(NUM_PAIRS);
 
-    this.W_12x120 = new Float32Array(12 * NUM_PAIRS);
-    for (let k = 0; k < 12; k++) {
-      this.W_12x120.set(this.core.U_120x120.subarray(k * NUM_PAIRS, (k + 1) * NUM_PAIRS), k * NUM_PAIRS);
+    this.wSent64 = new Float32Array(NUM_SLOTS);
+    this.wWord64 = new Float32Array(NUM_SLOTS);
+    this.wLett64 = new Float32Array(NUM_SLOTS);
+    let sS = 0, sW = 0, sL = 0;
+    for (let s = 0; s < NUM_SLOTS; s++) {
+      this.wSent64[s] = Math.exp(-(63 - s) / 36.0); sS += this.wSent64[s];
+      this.wWord64[s] = Math.exp(-(63 - s) / 10.0); sW += this.wWord64[s];
+      this.wLett64[s] = Math.exp(-(63 - s) / 2.2);  sL += this.wLett64[s];
     }
-    this.tmpW3x120 = new Float32Array(3 * NUM_PAIRS);
-    this.tmpG3x3 = new Float32Array(9);
+    for (let s = 0; s < NUM_SLOTS; s++) {
+      this.wSent64[s] /= sS; this.wWord64[s] /= sW; this.wLett64[s] /= sL;
+    }
+
     this.z12 = new Float32Array(12);
-    this.zVar12 = new Float32Array(12).fill(0.15);
     this.zNow8 = new Float32Array(8);
     this.gNow15 = new Float32Array(15);
     this.djCurlS8 = new Float32Array(8);
 
-    // 5 Authentic Psytrance Scales, 5 Roots & 4 Bass Grids
     this.scales5x8 = new Float32Array(40);
     const sList = [
       [0, 1, 4, 5, 7, 8, 10, 12],
@@ -97,34 +111,36 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
       [0, 2, 3, 5, 7, 9, 10, 12]
     ];
     for (let s = 0; s < 5; s++) this.scales5x8.set(makeScaleRatios(sList[s]), s * 8);
-    this.roots5 = new Float32Array([46.249, 48.999, 51.913, 55.000, 61.735]);
-    this.bassGrids4x16 = new Float32Array([
-      0.0, 0.95, 0.90, 1.00,  0.0, 0.95, 0.90, 1.00,  0.0, 0.95, 0.90, 1.00,  0.0, 0.95, 0.90, 1.00,
-      0.0, 0.00, 1.00, 0.00,  0.0, 0.00, 1.00, 0.65,  0.0, 0.00, 1.00, 0.00,  0.0, 0.70, 1.00, 0.00,
-      0.0, 0.95, 0.85, 0.00,  0.0, 0.95, 0.85, 0.95,  0.0, 0.95, 0.85, 0.00,  0.0, 0.95, 0.85, 0.95,
-      0.0, 0.95, 0.00, 0.95,  0.0, 0.00, 0.95, 0.95,  0.0, 0.95, 0.00, 0.95,  0.0, 0.95, 0.95, 0.00
-    ]);
+    this.roots5 = new Float32Array([46.249, 48.999, 51.913, 55.000, 58.270]);
+    this.fm2Ratios4 = new Float32Array([1.0, 1.5, 2.0, 3.0]);
 
-    this.audBar4 = 0.0; this.smoothDlHz = 2.30; this.fRootSmooth = 55.0;
-    this.scaleIdx = 0; this.bassPat = 0; this.breakdownSmooth = 0.0;
-    this.prevStep16 = -1; this.prevBar0 = 0;
+    this.audBar4 = 0.0; this.smoothDlHz = 2.30; this.fRootSmooth = 51.913;
+    this.scaleIdx = 0; this.bassPat = 0; this.genBurstEnv = 0.0;
+    this.prevStep16 = -1; this.prevBeat4 = -1;
 
+    this.kGateLat = 1.0; this.kDoubleLat = 0.0;
+    this.kRootLat = 51.913; this.kPunchLat = 340.0; this.kSweepLat = 82.0;
+    this.kDecayLat = 14.5; this.kClickLat = 1950.0;
+
+    this.bPhase = 0.0; this.bGateLat = 0.0; this.bFreqLat = 51.913; this.bDecayLat = 15.0;
     this.bSvf1 = 0.0; this.bSvf2 = 0.0;
-    this.padPhL = new Float32Array(3); this.padPhR = new Float32Array(3);
-    this.v1LatchedHz = 220.0; this.v1Freq = 220.0; this.v1Gate = 0.0;
-    this.v1Phase = 0.0; this.v1ModPh = 0.0; this.v1Cutoff = 1200.0; this.v1FormantF2 = 1600.0;
-    this.v1Svf1 = 0.0; this.v1Svf2 = 0.0;
-    this.v2LatchedHz = 330.0; this.v2Freq = 330.0; this.v2Gate = 0.0;
-    this.v2Phase = 0.0; this.v2ModPh = 0.0; this.v2Svf1 = 0.0; this.v2Svf2 = 0.0;
 
-    this.delayL = new Float32Array(DELAY_BUF_LEN);
-    this.delayR = new Float32Array(DELAY_BUF_LEN);
-    this.delayPtr = 0;
+    this.snGateLat = 0.0; this.snFreqLat = 185.0;
+    this.hatChLat = 0.0; this.hatOhLat = 0.0;
+    this.woodGateLat = 0.0; this.woodFreqLat = 311.0;
+
+    this.v1Freq = 207.65; this.v1Gate = 0.0; this.v1Ratchet = 0.0; this.v1DecayLat = 15.0;
+    this.v1Phase = 0.0; this.v1Cutoff = 1100.0;
+    this.v1Svf1 = 0.0; this.v1Svf2 = 0.0; this.v1Svf3 = 0.0; this.v1Svf4 = 0.0;
+
+    this.v2Freq = 311.13; this.v2Gate = 0.0; this.v2FmRatio = 1.5;
+    this.v2Phase = 0.0; this.v2ModPh = 0.0;
+    this.v2FormantF1 = 650.0; this.v2FormantF2 = 1600.0;
+    this.v2F1Svf1 = 0.0; this.v2F1Svf2 = 0.0; this.v2F2Svf1 = 0.0; this.v2F2Svf2 = 0.0;
 
     this.alphaHpf185 = 1.0 - Math.exp(-TWO_PI * 185.0 / this.fs);
     this.highHpfLpL = 0.0; this.highHpfLpR = 0.0; this.highRmsEma = 0.20;
 
-    // Smooth visualizer scratch buffers (zero jitter!)
     this.visAmp120 = new Float32Array(NUM_PAIRS);
     this.visTemp120 = new Float32Array(NUM_PAIRS);
     this.visSag120 = new Float32Array(NUM_PAIRS);
@@ -174,75 +190,65 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this.dbgCount++;
   }
 
-  // Extract 4 Orthogonal Multiscale Haar Horizons from ONE Continuous 64-Slot WM River!
-  _extractHaarHorizons() {
-    const M = this.M_agent, H = this.horizons4x120;
-    const inv32 = 1.0 / 32.0, inv16 = 1.0 / 16.0, inv7 = 1.0 / 7.0;
-    const n2 = [1e-8, 1e-8, 1e-8, 1e-8];
+  _projectHolographic120(slotNow) {
+    const M = this.M_agent, B = this.mBase120, Q = this.Q_120x120;
+    const wS = this.wSent64, wW = this.wWord64, wL = this.wLett64, fb = this.fastBurst120;
+    const headOff = 63 * NUM_PAIRS;
+    const offNow = slotNow * NUM_PAIRS, offPrev = ((slotNow - 4) & 63) * NUM_PAIRS;
 
+    let eSum = 0.0, mSum = 0.0;
     for (let d = 0; d < NUM_PAIRS; d++) {
-      let sFirst32 = 0.0, sMid16 = 0.0, sLast16 = 0.0, sRecent7 = 0.0;
-      for (let s = 0; s < 32; s++) sFirst32 += M[s * NUM_PAIRS + d];
-      for (let s = 32; s < 48; s++) sMid16 += M[s * NUM_PAIRS + d];
-      for (let s = 48; s < 64; s++) sLast16 += M[s * NUM_PAIRS + d];
-      for (let s = 56; s < 63; s++) sRecent7 += M[s * NUM_PAIRS + d];
+      B[d] += (M[headOff + d] - B[d]) * 0.00035;
+      const baseD = 0.80 * B[d];
+      const vm = M[offNow + d] - baseD;
+      const vp = M[offPrev + d] - baseD;
+      const dv = vm - vp;
+      this.mStep120[d] = vm;
+      eSum += vm * vm;
+      mSum += dv * dv;
 
-      const sSecond32 = sMid16 + sLast16;
-      const h0 = (sFirst32 + sSecond32) * (1.0 / 64.0);
-      const h1 = (sSecond32 - sFirst32) * inv32;
-      const h2 = (sLast16 - sMid16) * inv16;
-      const h3 = M[63 * NUM_PAIRS + d] - sRecent7 * inv7;
-
-      H[d] = h0; n2[0] += h0 * h0;
-      H[NUM_PAIRS + d] = h1; n2[1] += h1 * h1;
-      H[2 * NUM_PAIRS + d] = h2; n2[2] += h2 * h2;
-      H[3 * NUM_PAIRS + d] = h3; n2[3] += h3 * h3;
-    }
-    for (let g = 0; g < 4; g++) {
-      const inv = 1.0 / Math.sqrt(n2[g]), off = g * NUM_PAIRS;
-      for (let d = 0; d < NUM_PAIRS; d++) H[off + d] *= inv;
-    }
-  }
-
-  _updateAndProjectIntrinsic(quality) {
-    this._extractHaarHorizons();
-    const lr = 0.005 * Math.max(0.1, Math.min(1.0, quality));
-    const W = this.W_12x120, H = this.horizons4x120, T = this.tmpW3x120, G = this.tmpG3x3;
-
-    for (let g = 0; g < G_SLOTS; g++) {
-      const hOff = g * NUM_PAIRS, wBase = g * 3 * NUM_PAIRS;
-      for (let r = 0; r < 3; r++) {
-        const rOff = wBase + r * NUM_PAIRS;
-        let y = 0.0;
-        for (let d = 0; d < NUM_PAIRS; d++) y += W[rOff + d] * H[hOff + d];
-        const zIdx = g * 3 + r;
-        this.zVar12[zIdx] += ((y * y + 0.02) - this.zVar12[zIdx]) * 0.008;
-        const zn = Math.max(-2.5, Math.min(2.5, y / Math.sqrt(this.zVar12[zIdx] + 0.01)));
-        this.z12[zIdx] += (zn - this.z12[zIdx]) * 0.18;
-        for (let d = 0; d < NUM_PAIRS; d++) {
-          T[r * NUM_PAIRS + d] = W[rOff + d] + lr * y * (H[hOff + d] - y * W[rOff + d]);
-        }
+      let sSent = 0.0, sWord = 0.0, sLett = 0.0;
+      for (let s = 0; s < NUM_SLOTS; s++) {
+        const v = M[s * NUM_PAIRS + d] - baseD;
+        sSent += v * wS[s];
+        sWord += v * wW[s];
+        sLett += v * wL[s];
       }
-      for (let i = 0; i < 3; i++) {
-        for (let j = i; j < 3; j++) {
-          let dot = 0.0;
-          const iO = i * NUM_PAIRS, jO = j * NUM_PAIRS;
-          for (let d = 0; d < NUM_PAIRS; d++) dot += T[iO + d] * T[jO + d];
-          G[i * 3 + j] = dot; G[j * 3 + i] = dot;
-        }
-      }
-      for (let i = 0; i < 3; i++) {
-        const rOff = wBase + i * NUM_PAIRS;
-        const g0 = G[i * 3], g1 = G[i * 3 + 1], g2 = G[i * 3 + 2];
-        let n2 = 1e-10;
-        for (let d = 0; d < NUM_PAIRS; d++) {
-          const val = 1.5 * T[i * NUM_PAIRS + d] - 0.5 * (g0 * T[d] + g1 * T[NUM_PAIRS + d] + g2 * T[2 * NUM_PAIRS + d]);
-          W[rOff + d] = val; n2 += val * val;
-        }
-        const inv = 1.0 / Math.sqrt(n2);
-        for (let d = 0; d < NUM_PAIRS; d++) W[rOff + d] *= inv;
-      }
+      sWord -= 0.30 * sSent;
+      sLett -= 0.25 * sWord;
+      this.sSent120[d] = sSent;
+      this.sWord120[d] = sWord;
+      this.sStrk120[d] = (M[headOff + d] - baseD) + 0.95 * fb[d] + 0.35 * sLett;
     }
+
+    const Hm = this.H_macro120, Hw = this.H_word120, Hl = this.H_live120, Hb = this.H_burst120, Hs = this.H_step120;
+    const sS120 = this.sSent120, sW120 = this.sWord120, sSt120 = this.sStrk120, mSt = this.mStep120;
+    for (let k = 0; k < NUM_PAIRS; k++) {
+      const qOff = k * NUM_PAIRS;
+      let dm = 0.0, dw = 0.0, dl = 0.0, db = 0.0, ds = 0.0;
+      for (let d = 0; d < NUM_PAIRS; d++) {
+        const q = Q[qOff + d];
+        dm += q * sS120[d];
+        dw += q * sW120[d];
+        dl += q * sSt120[d];
+        db += q * fb[d];
+        ds += q * mSt[d];
+      }
+      Hm[k] += (2.0 * Math.tanh(dm * 2.0) - Hm[k]) * 0.14;
+      Hw[k] += (2.0 * Math.tanh(dw * 2.0) - Hw[k]) * 0.25;
+      Hl[k] += (2.2 * Math.tanh(dl * 2.2) - Hl[k]) * 0.55;
+      Hb[k] = db;
+      Hs[k] = ds;
+    }
+
+    for (let i = 0; i < 3; i++) {
+      this.z12[i] = Hm[i];
+      this.z12[3 + i] = Hw[3 + i];
+      this.z12[6 + i] = Hl[6 + i];
+      this.z12[9 + i] = Hl[9 + i];
+    }
+    this.stepEnergy = Math.tanh(Math.sqrt(eSum + 1e-8) * 1.8);
+    this.stepMotion = Math.tanh(Math.sqrt(mSum + 1e-8) * 2.2);
   }
 
   process(inputs, outputs) {
@@ -272,150 +278,222 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
 
     solver.stepBlind(dtSec);
     const a = this.eegMix, invA = 1.0 - a;
-    sblendSlots(solver.M_word, core.M_word, a, this.M_agent, NUM_SLOTS, NUM_PAIRS, 0.28);
+    sblendSlots(solver.M_word, core.M_word, a, this.M_agent, NUM_SLOTS, NUM_PAIRS, 0.45);
 
     let burstSq = 0.0;
     for (let d = 0; d < NUM_PAIRS; d++) {
       const fb = invA * solver.fastBurst120[d] + a * core.fastBurst120[d];
       this.fastBurst120[d] = fb;
-      this.wmHf120[d] = fb + 0.5 * this.M_agent[(NUM_SLOTS - 1) * NUM_PAIRS + d];
+      this.wmHf120[d] = fb + 0.65 * this.M_agent[(NUM_SLOTS - 1) * NUM_PAIRS + d];
       burstSq += fb * fb;
     }
-    const burstArtic = Math.min(1.0, Math.sqrt(burstSq / NUM_PAIRS) * 3.5);
+    const burstPeak = Math.min(1.5, Math.sqrt(burstSq / NUM_PAIRS) * 4.2);
+    this.genBurstEnv = Math.max(this.genBurstEnv * 0.92, Math.max(0.0, Math.min(1.0, burstPeak - 0.18)));
 
     const phaseQual = invA * 1.0 + a * core.phaseConsistency;
-    this._updateAndProjectIntrinsic(phaseQual);
-    const z = this.z12;
-
     const rNow = invA * solver.rWmSim + a * core.rWmBrain;
     this.rWmActive += (rNow - this.rWmActive) * 0.06;
     const targC = this.autoComplexity ? Math.max(this.cFloor, this.rWmActive) : this.cFloor;
-    this.complexityC += (targC - this.complexityC) * 0.03;
-    this.distortionEps += (Math.min(1.0, Math.max(0.0, this.complexityC - this.rWmActive) / Math.max(1.0, this.complexityC)) - this.distortionEps) * 0.06;
+    this.complexityC += (targC - this.complexityC) * 0.04;
+    const epsNow = Math.min(1.0, Math.max(0.0, this.complexityC - this.rWmActive) / Math.max(1.0, this.complexityC));
+    this.distortionEps += (epsNow - this.distortionEps) * 0.06;
     this.ckaFidelity += (phaseQual - this.ckaFidelity) * 0.06;
 
-    // ALL MUSICAL PARAMETERS STEERED BY PURE-PHASE WM (z[0..11])
-    const targetBpm = Math.max(112.0, Math.min(170.0, 140.0 + 26.0 * Math.tanh(z[0] * 0.85)));
-    this.smoothDlHz += ((targetBpm / 60.0) - this.smoothDlHz) * 0.003;
+    const rad = Math.max(0.0, Math.min(1.0, (this.complexityC - 0.50) / 7.5));
+    const thetaR = rad * (Math.PI * 0.46);
+    const c_R = Math.cos(thetaR), s_R = Math.sin(thetaR);
+    const wmMastery = Math.max(0.20, Math.min(1.0, (1.0 - 0.65 * this.distortionEps) * (0.4 + 0.6 * phaseQual)));
+
+    const slotNow = Math.floor(this.audBar4 * 16.0) & 63;
+    this._projectHolographic120(slotNow);
+    const Hm = this.H_macro120, Hw = this.H_word120, Hl = this.H_live120, Hb = this.H_burst120, Hs = this.H_step120;
+    const stepEnergy = this.stepEnergy, stepMotion = this.stepMotion;
+
+    const targetBpm = Math.max(124.0, Math.min(164.0, 140.0 + (4.0 * c_R + 22.0 * s_R) * Math.tanh(Hm[0] * 0.85)));
+    this.smoothDlHz += ((targetBpm / 60.0) - this.smoothDlHz) * 0.015;
     this.world.stepBlock(dtSec, this.smoothDlHz);
 
-    const isBreak = sig((-z[1] - 0.55) * 4.5);
-    this.breakdownSmooth += (isBreak - this.breakdownSmooth) * 0.025;
-    const grooveDrive = Math.max(0.0, Math.min(1.0, 1.0 - 0.94 * this.breakdownSmooth));
-
-    const bar0 = this.audBar4 < 0.08 ? 1 : 0;
-    const isNewBar = (bar0 === 1 && this.prevBar0 === 0);
-    this.prevBar0 = bar0;
+    const beat4 = Math.floor(this.audBar4) & 3;
+    const isNewBeat = (beat4 !== this.prevBeat4);
+    this.prevBeat4 = beat4;
 
     const step16 = Math.floor(this.audBar4 * 4.0) & 15;
     const isNew16 = (step16 !== this.prevStep16);
     this.prevStep16 = step16;
 
-    if (isNewBar) {
-      const rIdx = Math.max(0, Math.min(4, Math.floor((0.5 + 0.49 * Math.tanh(z[3] * 0.9)) * 4.99)));
-      this.fRootSmooth += (this.roots5[rIdx] - this.fRootSmooth) * 0.65;
-      this.scaleIdx = Math.max(0, Math.min(4, Math.floor((0.5 + 0.49 * Math.tanh(z[4] * 0.9)) * 4.99)));
-      this.bassPat = Math.max(0, Math.min(3, Math.floor((0.5 + 0.49 * Math.tanh(z[2] * 0.9)) * 3.99)));
-    }
+    if (isNewBeat) {
+      const rIdx = Math.max(0, Math.min(4, Math.floor((0.5 + 0.49 * Math.tanh(Hw[3] * 0.95)) * 4.99)));
+      const targRoot = (1.0 - 0.65 * s_R) * 51.913 + 0.65 * s_R * this.roots5[rIdx];
+      this.fRootSmooth += (targRoot - this.fRootSmooth) * 0.45;
+      const candScale = Math.max(0, Math.min(4, Math.floor((0.5 + 0.49 * Math.tanh(Hw[4] * 0.95)) * 4.99)));
+      this.scaleIdx = s_R > 0.20 ? candScale : 0;
 
-    for (let k = 0; k < 8; k++) { this.gNow15[5 + k] = z[k]; this.djCurlS8[k] = z[4 + k]; this.zNow8[k] = z[k]; }
-    sb.updateBlockWeights(this.wmHf120, this.gNow15, this.djCurlS8, isNew16, this.stochastic);
+      const hKbeat = Hs[beat4];
+      const kAnchorB = beat4 === 0 ? 1.0 : 0.92;
+      const kWmB = sig(hKbeat * 2.2 + stepMotion * 1.4 + 0.4);
+      const candKgate = c_R * kAnchorB + s_R * kWmB;
+      this.kGateLat = candKgate > 0.42 ? candKgate : 0.0;
+      this.kDoubleLat = (s_R > 0.35 && stepMotion > 0.55 && beat4 === 3) ? 1.0 : 0.0;
+      this.kRootLat = this.fRootSmooth;
+      this.kPunchLat = 330.0 + (40.0 * c_R + 130.0 * s_R) * sig(Hs[6]);
+      this.kSweepLat = 78.0 + 28.0 * s_R * Math.tanh(Hs[7]);
+      this.kDecayLat = 14.0 + 4.0 * s_R * Math.tanh(Hs[8]);
+      this.kClickLat = 1950.0 + 750.0 * s_R * Math.tanh(Hs[9]);
+    }
 
     const scOff = this.scaleIdx * 8;
-    if (isNew16) {
-      const stepAct = sig((z[6] * 1.4 + z[5] * 0.8) * 2.0);
-      const v1Fires = (stepAct > 0.42 ? 1.0 : 0.0) * (1.0 - 0.25 * this.breakdownSmooth);
-      const deg1 = Math.max(0, Math.min(7, Math.floor((0.5 + 0.49 * Math.tanh(z[7] * 1.1 + 0.35 * z[6])) * 7.99)));
-      const oct1 = z[8] > 0.45 ? 8.0 : 4.0;
-      this.v1LatchedHz = Math.max(140.0, Math.min(1400.0, this.fRootSmooth * oct1 * this.scales5x8[scOff + deg1]));
-      this.v1Gate = v1Fires * (0.45 + 0.55 * stepAct);
+    const isOffKick = (step16 & 3) !== 0 ? 1.0 : 0.0;
+    const isOffAnd = (step16 & 3) === 2 ? 1.0 : 0.0;
 
-      const v2Fires = (1.0 - v1Fires) * sig((z[9] * 1.3 + z[10] * 0.9) * 2.2);
-      const deg2 = Math.max(0, Math.min(7, Math.floor((0.5 + 0.49 * Math.tanh(z[10] * 1.1 - 0.3 * z[7])) * 7.99)));
-      const oct2 = z[10] > 0.2 ? 8.0 : 4.0;
-      this.v2LatchedHz = Math.max(180.0, Math.min(1800.0, this.fRootSmooth * oct2 * this.scales5x8[scOff + deg2]));
-      this.v2Gate = v2Fires;
+    if (isNew16) {
+      const bAnchor = isOffKick * (0.94 + 0.06 * isOffAnd);
+      const bWmVel = isOffKick * sig(Hs[16] * 1.8 + stepEnergy * 1.4 + 0.5 * isOffAnd);
+      this.bGateLat = c_R * bAnchor + s_R * (bWmVel > 0.36 ? bWmVel : 0.0);
+      let bIntIdx = 0;
+      if (s_R > 0.28 && Hs[20] > 0.65) bIntIdx = 4;
+      else if (s_R > 0.45 && Hs[20] < -0.75) bIntIdx = 1;
+      this.bFreqLat = this.fRootSmooth * this.scales5x8[scOff + bIntIdx];
+      this.bDecayLat = 16.0 - 5.0 * s_R * Math.tanh(Hs[21]);
+
+      let bestB = 0, bestBV = -1.0;
+      for (let i = 0; i < 4; i++) {
+        const av = Math.abs(Hw[16 + i]);
+        if (av > bestBV) { bestBV = av; bestB = i; }
+      }
+      this.bassPat = bestB;
+
+      const isBb = (step16 === 4 || step16 === 12) ? 1.0 : 0.0;
+      this.hatChLat = c_R * (0.45 * isOffAnd + 0.15 * isOffKick) + s_R * (Hs[24] > 0.05 ? sig(Hs[24] * 2.0) * 0.55 : 0.0);
+      this.hatOhLat = c_R * isOffAnd * 0.55 + s_R * ((Hs[25] > 0.55 && isOffKick > 0.5) ? 0.65 : 0.0);
+      this.snGateLat = c_R * isBb * 0.65 + s_R * (Hs[26] > 0.42 ? sig(Hs[26] * 2.2) * 0.85 : 0.0);
+      this.snFreqLat = 175.0 + 70.0 * sig(Hs[28]);
+      this.woodGateLat = s_R * (stepMotion > 0.48 && Hs[27] > 0.35 ? 1.0 : 0.0) * (1.0 - isBb);
+      const wDeg = Math.max(0, Math.min(7, Math.floor((0.5 + 0.49 * Math.tanh(Hs[29])) * 7.99)));
+      this.woodFreqLat = this.fRootSmooth * 4.0 * this.scales5x8[scOff + wDeg];
     }
-    this.v1Freq += (this.v1LatchedHz - this.v1Freq) * (z[8] > 0.25 ? 0.14 : 0.92);
-    this.v2Freq += (this.v2LatchedHz - this.v2Freq) * 0.85;
-    this.v1Cutoff += (Math.max(320, Math.min(4600, 420.0 + 3400.0 * sig(z[8] * 1.4 + 0.4 * this.breakdownSmooth))) - this.v1Cutoff) * 0.08;
-    this.v1FormantF2 += (Math.max(750, Math.min(3200, 900.0 + 1800.0 * sig(z[9] * 1.5))) - this.v1FormantF2) * 0.08;
+
+    for (let k = 0; k < 8; k++) { this.gNow15[5 + k] = Hl[64 + k]; this.djCurlS8[k] = Hl[72 + k]; this.zNow8[k] = this.z12[k]; }
+    sb.updateBlockWeights(this.wmHf120, this.gNow15, this.djCurlS8, isNew16, this.stochastic);
+
+    let bestDeg1 = 0, bestVal1 = -99.0, bestDeg2 = 0, bestVal2 = -99.0;
+    for (let k = 0; k < 8; k++) {
+      const l1 = Hl[32 + k] * 1.6 + 0.5 * Hw[32 + k];
+      if (l1 > bestVal1) { bestVal1 = l1; bestDeg1 = k; }
+      const l2 = Hl[49 + k] * 1.6 - 0.35 * l1;
+      if (l2 > bestVal2) { bestVal2 = l2; bestDeg2 = k; }
+    }
+    const v1Oct = (Hw[40] > 0.65 && (step16 & 3) === 2) ? 8.0 : 4.0;
+    const candV1Hz = Math.max(110.0, Math.min(1650.0, this.fRootSmooth * v1Oct * this.scales5x8[scOff + bestDeg1]));
+    const candV1Gate = (Hl[41] > (0.15 - 0.35 * s_R) ? 1.0 : 0.0) * (0.45 + 0.55 * sig(Hl[42] * 2.0));
+    const candRatchet = (s_R > 0.35 && Hl[43] > 0.55 && candV1Gate > 0.2) ? 1.0 : 0.0;
+
+    const withKB = (this.mode === 'psytrance');
+    if (withKB) {
+      if (isNew16) {
+        this.v1Freq = candV1Hz;
+        this.v1Gate = candV1Gate;
+        this.v1Ratchet = candRatchet;
+        this.v1DecayLat = Math.max(8.0, Math.min(24.0, 19.0 - 9.0 * sig(Hl[44] * 1.4)));
+      }
+    } else {
+      this.v1Freq += (candV1Hz - this.v1Freq) * 0.25;
+      this.v1Gate += (Math.max(candV1Gate * 0.65, this.genBurstEnv) - this.v1Gate) * 0.35;
+    }
+
+    const targFc1 = Math.max(260.0, Math.min(5600.0, 320.0 + 4400.0 * sig(Hl[45] * 1.6 + 0.75 * Hb[45])));
+    this.v1Cutoff += (targFc1 - this.v1Cutoff) * 0.45;
+
+    const strokeE = Math.sqrt(0.5 * (Hl[46] * Hl[46] + Hl[47] * Hl[47]) + 1e-8);
+    const v2Cap = sig((strokeE - (0.30 - 0.15 * s_R)) * 5.5);
+    const hocket = Math.max(0.0, 1.0 - (0.85 * c_R + 0.50 * s_R * wmMastery) * (this.v1Gate > 0.2 ? 1.0 : 0.0));
+    const candV2Gate = hocket * v2Cap * sig(Hl[48] * 2.2 + 0.4) * (s_R > 0.12 ? 1.0 : 0.0);
+    const candV2Hz = Math.max(150.0, Math.min(1750.0, this.fRootSmooth * 4.0 * this.scales5x8[scOff + bestDeg2]));
+    const fm2Idx = Math.max(0, Math.min(3, Math.floor((0.5 + 0.49 * Math.tanh(Hl[57] * 1.4)) * 3.99)));
+    const candFm2R = this.fm2Ratios4[fm2Idx];
+
+    if (withKB) {
+      if (isNew16) {
+        this.v2Freq = candV2Hz;
+        this.v2Gate = candV2Gate;
+        this.v2FmRatio = candFm2R;
+      }
+    } else {
+      this.v2Freq += (candV2Hz - this.v2Freq) * 0.25;
+      this.v2Gate += (candV2Gate - this.v2Gate) * 0.35;
+      this.v2FmRatio = candFm2R;
+    }
+    this.v2FormantF1 += (Math.max(320.0, Math.min(950.0, 360.0 + 550.0 * sig(Hl[58] * 1.5))) - this.v2FormantF1) * 0.45;
+    this.v2FormantF2 += (Math.max(750.0, Math.min(3200.0, 850.0 + 2150.0 * sig(Hl[59] * 1.5 + 0.5 * Hb[59]))) - this.v2FormantF2) * 0.45;
 
     const dlStep = this.smoothDlHz * invFs, dlPer = 1.0 / this.smoothDlHz;
-    const bassAcc = this.bassGrids4x16[this.bassPat * 16 + step16];
-    const bassBite = 550.0 + 1350.0 * sig(z[2] * 1.2 + 0.3 * z[0]);
-    const pan1 = Math.tanh(z[6] * 0.8) * 0.38, pan2 = -pan1 * 1.35;
-    const fm1 = 0.10 + 0.35 * sig(z[9]) + 0.25 * burstArtic;
-    const fm2 = 0.40 + 0.70 * burstArtic;
-    const padBright = 0.25 + 0.75 * sig(z[1] * 0.8 + 1.2 * this.breakdownSmooth);
-    const padInc0 = this.fRootSmooth * 2.0 * TWO_PI * invFs;
-    const padInc1 = this.fRootSmooth * 2.0 * this.scales5x8[scOff + 2] * TWO_PI * invFs;
-    const padInc2 = this.fRootSmooth * 2.0 * this.scales5x8[scOff + 4] * TWO_PI * invFs;
+    const useDbl = (step16 === 15 && this.kDoubleLat > 0.5);
+    const kGate = this.kGateLat, kRoot = this.kRootLat, kPunch = this.kPunchLat, kSweep = this.kSweepLat, kDecay = this.kDecayLat, kClick = this.kClickLat;
+    const bDt = this.bFreqLat * invFs, bGate = this.bGateLat, bDecay = this.bDecayLat;
+    const fcBTop = 500.0 + 2100.0 * sig(Hl[60] * 1.4);
+    const sqBlend = sig(Hl[63] * 1.8) * s_R;
+    const v1Q = 0.28 - 0.16 * sig(Hl[62] * (c_R + 2.0 * s_R));
+    const pan1 = Math.tanh(Hl[81] * 0.9) * 0.42;
+    const pan2 = c_R * (-pan1 * 1.25) + s_R * (Math.tanh(Hl[107] * 1.1) * 0.60);
+    const woodPan = Math.tanh(Hl[108]) * 0.55;
+    const fm2 = 0.25 + 0.70 * sig(Hl[106]);
     const v1Dt = this.v1Freq * invFs, v2Dt = this.v2Freq * invFs;
-
-    const dSamps = Math.max(4096, Math.min(DELAY_BUF_LEN - 8, Math.floor(0.75 * this.fs / this.smoothDlHz)));
-    const dubSend = Math.max(0.15, Math.min(0.65, 0.25 + 0.40 * sig(z[11] * 1.2 + 0.8 * this.breakdownSmooth)));
-    const dubFb = Math.max(0.20, Math.min(0.42, 0.28 + 0.14 * this.breakdownSmooth));
-    const riser = this.breakdownSmooth * 0.18 * (0.4 + 0.6 * sig(z[11]));
-    const withKB = (this.mode === 'psytrance');
+    const genBurstAir = this.genBurstEnv * this.genBurstEnv * 0.16;
     const micIn = (inputs[0] && inputs[0][0]) ? inputs[0][0] : null;
 
     let highSq = 0.0;
     for (let n = 0; n < N; n++) {
       const dlp = (this.audBar4 + dlStep * n) % 1.0;
       const tk = dlp * dlPer;
-      const t16 = ((dlp * 4.0) % 1.0) * (dlPer * 0.25);
-      const sidechain = (1.0 - grooveDrive) + grooveDrive * (sig((dlp - 0.19) * 65.0) * sig((0.985 - dlp) * 85.0));
+      const s16p = (dlp * 4.0) % 1.0;
+      const t16 = s16p * (dlPer * 0.25);
+      const t32 = ((dlp * 8.0) % 1.0) * (dlPer * 0.125);
+      const sidechain = withKB ? (sig((dlp - 0.17) * 65.0) * sig((0.985 - dlp) * 85.0)) : 1.0;
 
-      const phiK = TWO_PI * (this.fRootSmooth * tk + (340.0 / 82.0) * (1.0 - Math.exp(-82.0 * tk)));
-      const kEnv = (1.0 - Math.exp(-800 * tk)) * Math.exp(-15.5 * tk) * sig((0.23 - dlp) * 70.0);
-      const kickN = (Math.sin(phiK) + 0.16 * Math.sin(TWO_PI * 1950 * tk) * Math.exp(-580 * tk)) * kEnv * (0.88 * grooveDrive);
+      const tkEff = useDbl ? t16 : tk;
+      const kWin = useDbl ? (sig((0.24 - s16p) * 75.0) * 0.85) : sig((0.25 - dlp) * 75.0);
+      const phiK = TWO_PI * (kRoot * tkEff + (kPunch / kSweep) * (1.0 - Math.exp(-kSweep * tkEff)));
+      const kEnv = (1.0 - Math.exp(-950 * tkEff)) * Math.exp(-kDecay * tkEff) * kWin * kGate;
+      const kickN = (Math.sin(phiK) + 0.20 * Math.sin(TWO_PI * kClick * tkEff) * Math.exp(-560 * tkEff)) * kEnv * 0.96;
 
-      const bPh01 = (this.fRootSmooth * t16) % 1.0;
-      const bSaw = (2.0 * bPh01 - 1.0) - polyBlep(bPh01, this.fRootSmooth * invFs);
-      const fcB = Math.min(2200, 125.0 + bassBite * Math.exp(-26.0 * t16));
+      this.bPhase = (this.bPhase + bDt) % 1.0;
+      const bPh01 = withKB ? ((this.bFreqLat * t16) % 1.0) : this.bPhase;
+      const bSaw = (2.0 * bPh01 - 1.0) - polyBlep(bPh01, bDt);
+      const fcB = withKB ? Math.min(2800, 130.0 + fcBTop * Math.exp(-23.0 * t16)) : (140.0 + 750.0 * sig(Hl[60]));
       const gB = Math.min(0.75, Math.tan(Math.PI * fcB * invFs));
-      const a1B = 1.0 / (1.0 + gB * (gB + 0.72)), a2B = gB * a1B, a3B = gB * a2B;
+      const a1B = 1.0 / (1.0 + gB * (gB + 0.70)), a2B = gB * a1B, a3B = gB * a2B;
       const bv3 = bSaw - this.bSvf2, bv1 = a1B * this.bSvf1 + a2B * bv3, bv2 = this.bSvf2 + a2B * this.bSvf1 + a3B * bv3;
       this.bSvf1 = 2.0 * bv1 - this.bSvf1; this.bSvf2 = 2.0 * bv2 - this.bSvf2;
-      const bEnv = (1.0 - Math.exp(-950 * t16)) * Math.exp(-15.0 * t16) * sidechain * bassAcc;
-      const bassN = Math.tanh((bv2 * 0.62 + Math.sin(bPh01 * TWO_PI) * 0.65) * 1.15) * bEnv * (0.76 * grooveDrive);
+      const bEnv = withKB ? ((1.0 - Math.exp(-980 * t16)) * Math.exp(-bDecay * t16) * sidechain * bGate) : (0.25 + 0.55 * stepEnergy);
+      const bassN = Math.tanh((bv2 * 0.65 + Math.sin(bPh01 * TWO_PI) * 0.78) * 1.22) * bEnv * (withKB ? 0.85 : 0.45);
 
-      this.padPhL[0] = (this.padPhL[0] + padInc0) % TWO_PI; this.padPhR[0] = (this.padPhR[0] + padInc0 * 1.0035) % TWO_PI;
-      this.padPhL[1] = (this.padPhL[1] + padInc1) % TWO_PI; this.padPhR[1] = (this.padPhR[1] + padInc1 * 1.0035) % TWO_PI;
-      this.padPhL[2] = (this.padPhL[2] + padInc2) % TWO_PI; this.padPhR[2] = (this.padPhR[2] + padInc2 * 1.0035) % TWO_PI;
-      const padLvl = (0.14 + 0.28 * this.breakdownSmooth) * (0.35 + 0.65 * sidechain) * 0.333;
-      const padL = (Math.sin(this.padPhL[0]) + Math.sin(this.padPhL[1]) + Math.sin(this.padPhL[2])
-                  + 0.30 * padBright * (Math.sin(2 * this.padPhL[0]) + Math.sin(2 * this.padPhL[1]) + Math.sin(2 * this.padPhL[2]))) * padLvl;
-      const padR = (Math.sin(this.padPhR[0]) + Math.sin(this.padPhR[1]) + Math.sin(this.padPhR[2])
-                  + 0.30 * padBright * (Math.sin(2 * this.padPhR[0]) + Math.sin(2 * this.padPhR[1]) + Math.sin(2 * this.padPhR[2]))) * padLvl;
-
+      const tAcid = this.v1Ratchet > 0.5 ? t32 : t16;
       this.v1Phase = (this.v1Phase + v1Dt) % 1.0;
-      this.v1ModPh = (this.v1ModPh + v1Dt * 2.0 * TWO_PI) % TWO_PI;
-      const v1Raw = (2.0 * this.v1Phase - 1.0) - polyBlep(this.v1Phase, v1Dt) + Math.sin(this.v1ModPh) * fm1 * 0.30;
-      const fc1 = Math.min(5200, this.v1Cutoff * (0.45 + 1.15 * Math.exp(-18.0 * t16)));
+      const v1Saw = (2.0 * this.v1Phase - 1.0) - polyBlep(this.v1Phase, v1Dt);
+      const v1Sq = this.v1Phase < 0.5 ? 0.75 : -0.75;
+      const v1Raw = (1.0 - sqBlend) * v1Saw + sqBlend * v1Sq;
+      const fc1 = withKB ? Math.min(5600, this.v1Cutoff * (0.45 + 1.25 * Math.exp(-this.v1DecayLat * tAcid))) : this.v1Cutoff;
       const g1 = Math.min(0.78, Math.tan(Math.PI * fc1 * invFs));
-      const a11 = 1.0 / (1.0 + g1 * (g1 + 0.31)), a21 = g1 * a11, a31 = g1 * a21;
+      const a11 = 1.0 / (1.0 + g1 * (g1 + v1Q)), a21 = g1 * a11, a31 = g1 * a21;
       const u31 = v1Raw - this.v1Svf2, u11 = a11 * this.v1Svf1 + a21 * u31, u21 = this.v1Svf2 + a21 * this.v1Svf1 + a31 * u31;
       this.v1Svf1 = 2.0 * u11 - this.v1Svf1; this.v1Svf2 = 2.0 * u21 - this.v1Svf2;
-      const sig1 = Math.tanh(u21 * 0.78) * (1.0 - Math.exp(-850 * t16)) * Math.exp(-15.0 * t16) * this.v1Gate * sidechain * 0.52;
+      const u31b = u21 - this.v1Svf4, u11b = a11 * this.v1Svf3 + a21 * u31b, u21b = this.v1Svf4 + a21 * this.v1Svf3 + a31 * u31b;
+      this.v1Svf3 = 2.0 * u11b - this.v1Svf3; this.v1Svf4 = 2.0 * u21b - this.v1Svf4;
+      const env1 = withKB ? ((1.0 - Math.exp(-950 * tAcid)) * Math.exp(-this.v1DecayLat * tAcid) * this.v1Gate * sidechain) : this.v1Gate;
+      const sig1 = Math.tanh(u21b * 0.85) * env1 * 0.58;
 
       this.v2Phase = (this.v2Phase + v2Dt) % 1.0;
-      this.v2ModPh = (this.v2ModPh + v2Dt * 1.5 * TWO_PI) % TWO_PI;
+      this.v2ModPh = (this.v2ModPh + v2Dt * this.v2FmRatio * TWO_PI) % TWO_PI;
       const v2Raw = Math.sin(this.v2Phase * TWO_PI + fm2 * Math.sin(this.v2ModPh));
-      const g2 = Math.min(0.78, Math.tan(Math.PI * this.v1FormantF2 * invFs));
-      const a12 = 1.0 / (1.0 + g2 * (g2 + 0.28)), a22 = g2 * a12, a32 = g2 * a22;
-      const u32 = v2Raw - this.v2Svf2, u12 = a12 * this.v2Svf1 + a22 * u32, u22 = this.v2Svf2 + a22 * this.v2Svf1 + a32 * u32;
-      this.v2Svf1 = 2.0 * u12 - this.v2Svf1; this.v2Svf2 = 2.0 * u22 - this.v2Svf2;
-      const sig2 = Math.tanh(u12 * 1.35) * (1.0 - Math.exp(-900 * t16)) * Math.exp(-22.0 * t16) * this.v2Gate * sidechain * 0.44;
-
-      const dryL = sig1 * 0.5 * (1.0 - pan1) + sig2 * 0.5 * (1.0 - pan2);
-      const dryR = sig1 * 0.5 * (1.0 + pan1) + sig2 * 0.5 * (1.0 + pan2);
-      const rIdx = (this.delayPtr - dSamps + DELAY_BUF_LEN) & (DELAY_BUF_LEN - 1);
-      const delL = this.delayL[rIdx], delR = this.delayR[rIdx];
-      this.delayL[this.delayPtr] = Math.tanh(dryL * dubSend + delR * dubFb);
-      this.delayR[this.delayPtr] = Math.tanh(dryR * dubSend + delL * dubFb);
-      this.delayPtr = (this.delayPtr + 1) & (DELAY_BUF_LEN - 1);
+      const gF1 = Math.min(0.78, Math.tan(Math.PI * this.v2FormantF1 * invFs));
+      const a1F1 = 1.0 / (1.0 + gF1 * (gF1 + 0.26)), a2F1 = gF1 * a1F1, a3F1 = gF1 * a2F1;
+      const u3F1 = v2Raw - this.v2F1Svf2, u1F1 = a1F1 * this.v2F1Svf1 + a2F1 * u3F1, u2F1 = this.v2F1Svf2 + a2F1 * this.v2F1Svf1 + a3F1 * u3F1;
+      this.v2F1Svf1 = 2.0 * u1F1 - this.v2F1Svf1; this.v2F1Svf2 = 2.0 * u2F1 - this.v2F1Svf2;
+      const gF2 = Math.min(0.78, Math.tan(Math.PI * this.v2FormantF2 * invFs));
+      const a1F2 = 1.0 / (1.0 + gF2 * (gF2 + 0.24)), a2F2 = gF2 * a1F2, a3F2 = gF2 * a2F2;
+      const u3F2 = v2Raw - this.v2F2Svf2, u1F2 = a1F2 * this.v2F2Svf1 + a2F2 * u3F2, u2F2 = this.v2F2Svf2 + a2F2 * this.v2F2Svf1 + a3F2 * u3F2;
+      this.v2F2Svf1 = 2.0 * u1F2 - this.v2F2Svf1; this.v2F2Svf2 = 2.0 * u2F2 - this.v2F2Svf2;
+      const env2 = withKB ? ((1.0 - Math.exp(-950 * t16)) * Math.exp(-21.0 * t16) * this.v2Gate * sidechain) : this.v2Gate;
+      const sig2 = Math.tanh((u1F1 + u1F2) * 1.15) * env2 * 0.46;
 
       let nL = 0.0, nR = 0.0;
       const np = sb.noisePtr; sb.noisePtr = (np + 1) & (NOISE_RING_LEN - 1);
@@ -423,21 +501,31 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
         const sv = sb.noiseBands32xL[b * NOISE_RING_LEN + np];
         nL += sv * sb.wL32[b]; nR += sv * sb.wR32[b];
       }
-      const tOff8 = ((dlp + 0.5) % 1.0) * dlPer;
-      const hEnv = Math.exp(-tOff8 * 28.0) * (0.30 * grooveDrive) + Math.exp(-70.0 * t16) * (0.14 * burstArtic) + riser;
-      const hatL = nL * hEnv, hatR = nR * hEnv;
 
-      const rHL = dryL + delL * (0.45 * sidechain) + padL + hatL * 0.80;
-      const rHR = dryR + delR * (0.45 * sidechain) + padR + hatR * 0.80;
+      let hatL = 0.0, hatR = 0.0, snL = 0.0, snR = 0.0, woodSig = 0.0;
+      if (withKB) {
+        const hEnv = Math.exp(-64.0 * t16) * this.hatChLat * 0.20 + Math.exp(-26.0 * t16) * this.hatOhLat * 0.16;
+        hatL = nL * hEnv; hatR = nR * hEnv;
+        const snBody = Math.sin(TWO_PI * (this.snFreqLat * t16 + 2.0 * (1.0 - Math.exp(-110.0 * t16)))) * Math.exp(-38.0 * t16) * this.snGateLat * 0.26;
+        const snSnap = Math.exp(-36.0 * t16) * this.snGateLat * 0.28;
+        snL = (snBody + nL * snSnap) * sidechain;
+        snR = (snBody + nR * snSnap) * sidechain;
+        woodSig = Math.sin(TWO_PI * this.woodFreqLat * t16 + 1.5 * Math.sin(TWO_PI * this.woodFreqLat * 1.414 * t16) * Math.exp(-90.0 * t16)) * Math.exp(-55.0 * t16) * this.woodGateLat * 0.24;
+      } else {
+        hatL = nL * genBurstAir; hatR = nR * genBurstAir;
+      }
+
+      const rHL = sig1 * 0.5 * (1.0 - pan1) + sig2 * 0.5 * (1.0 - pan2) + woodSig * 0.5 * (1.0 - woodPan) + snL + hatL;
+      const rHR = sig1 * 0.5 * (1.0 + pan1) + sig2 * 0.5 * (1.0 + pan2) + woodSig * 0.5 * (1.0 + woodPan) + snR + hatR;
       this.highHpfLpL += (rHL - this.highHpfLpL) * this.alphaHpf185;
       this.highHpfLpR += (rHR - this.highHpfLpR) * this.alphaHpf185;
       const hL = rHL - this.highHpfLpL, hR = rHR - this.highHpfLpR;
       highSq += hL * hL + hR * hR;
 
-      let lRaw = withKB ? (kickN + bassN) : (Math.sin(bPh01 * TWO_PI) * 0.30);
+      let lRaw = withKB ? (kickN + bassN) : bassN;
       if (this.mode === 'accompaniment' && micIn) lRaw = micIn[n] * (1.0 - this.wetMix * 0.45) + lRaw * 0.35;
-      const lM = Math.tanh(lRaw * 1.06) * 0.76;
-      const hG = (this.mode === 'generator' ? 1.30 : this.wetMix * 1.15) / Math.sqrt(1.0 + 1.1 * this.highRmsEma * this.highRmsEma);
+      const lM = Math.tanh(lRaw * 1.12) * 0.82;
+      const hG = (this.mode === 'generator' ? 1.25 : this.wetMix * 1.05) / Math.sqrt(1.0 + 1.1 * this.highRmsEma * this.highRmsEma);
       const mL = lM + hL * hG, mR = lM + hR * hG;
       outL[n] = (mL / Math.sqrt(1.0 + 0.14 * mL * mL)) * 0.94;
       outR[n] = (mR / Math.sqrt(1.0 + 0.14 * mR * mR)) * 0.94;
@@ -446,7 +534,6 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
     this.highRmsEma += (Math.sqrt(highSq / (2 * N) + 1e-8) - this.highRmsEma) * 0.04;
     this.audBar4 = ((this.audBar4 + dlStep * N) % 4.0 + 4.0) % 4.0;
 
-    // Smooth 60-FPS telemetry for WebGL2 Mandala (anti-aliased along the continuous river, zero jitter!)
     if ((this.visActive || this.debugActive) && (this.tickCounter++ & 7) === 0) {
       const M = this.M_agent;
       for (let d = 0; d < NUM_PAIRS; d++) {
@@ -460,7 +547,7 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
         this.visNow120[d] += (sN - this.visNow120[d]) * 0.25;
         this.visFut120[d] += (sF - this.visFut120[d]) * 0.25;
 
-        const ampNow = Math.min(2.5, Math.abs(sF) * 14.0 + Math.abs(this.fastBurst120[d]) * 2.2);
+        const ampNow = Math.min(2.5, Math.abs(sF) * 14.0 + Math.abs(this.fastBurst120[d]) * 2.4);
         const tmpNow = Math.tanh((sF - sP) * 4.0);
         this.visAmp120[d] += (ampNow - this.visAmp120[d]) * 0.22;
         this.visTemp120[d] += (tmpNow - this.visTemp120[d]) * 0.22;
@@ -475,7 +562,7 @@ class NeuroPedalWorklet extends AudioWorkletProcessor {
         ckaFidelity: this.ckaFidelity, phaseQual: phaseQual,
         highGammaActive: core.highGammaActive, hgThetaCoh: core.hgThetaCoh,
         signMatrix: core.signMatrixCiplv,
-        formantF1: this.v1Cutoff, formantF2: this.v1FormantF2, noteHz: this.v1Freq,
+        formantF1: this.v1Cutoff, formantF2: this.v2FormantF2, noteHz: this.v1Freq,
         waveBeta: [core.waveBetaX, core.waveBetaY], waveFastG: [core.waveFastGX, core.waveFastGY],
         amp120: this.visAmp120, temp120: this.visTemp120, sag120: this.visSag120,
         s120: this.visS120, zPast: this.visPast120, zNow: this.visNow120, zFut: this.visFut120
